@@ -1,0 +1,15 @@
+{
+  "name": "Jagdzone",
+  "short_name": "Jagdzone",
+  "description": "Das Live-Fangspiel in deiner Stadt",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "lang": "de",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

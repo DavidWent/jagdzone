@@ -1,0 +1,42 @@
+# Jagdzone – Spielregeln (Version 1)
+
+## Ziel
+- **Gejagte:** Bis zum Ende der Jagdzeit nicht gefangen werden. Es reicht, wenn **eine** Person übrig bleibt.
+- **Jäger:** Alle Gejagten fangen, bevor die Zeit abläuft.
+
+## Vorbereitung
+1. Eine Person erstellt das Spiel und wird damit **Spielleiter** (👑). Alle anderen treten mit dem 4-stelligen Spiel-Code bei.
+2. Es braucht **mindestens 4 Spieler**.
+3. Der Spielleiter verteilt die Rollen, entweder von Hand oder zufällig. Es muss mindestens 1 Jäger und mindestens 1 Gejagter dabei sein. Beispiele: 1 Jäger gegen 3 Gejagte, oder 2 gegen 4.
+4. Der Spielleiter legt auf der Karte die **Spielzone** fest, einen Kreis mit frei wählbarem Radius. Alle Spieler sehen die Zone auf ihrer Karte.
+5. Einstellungen (Standardwerte in Klammern):
+   - **Jagdzeit** (60 min): So lange läuft die Jagd nach dem Vorsprung.
+   - **Vorsprung** (5 min): So lange haben die Gejagten Zeit wegzulaufen.
+   - **Ping-Intervall** (5 min): So oft wird der Standort der Gejagten gesendet.
+   - **Strafe** (5 min): So lange ist ein Gejagter nach einem Regelverstoß LIVE sichtbar.
+
+## Ablauf
+1. **Start:** Alle stehen am selben Ort. Der Spielleiter drückt auf „Spiel starten“.
+2. **Vorsprung:** Die Gejagten laufen los. Die Jäger bleiben am Startpunkt, bis ihr Timer abgelaufen ist.
+3. **Jagd:** Zum Jagdstart und danach in jedem Ping-Intervall wird der **aktuelle Standort jedes Gejagten** an alle Jäger gesendet.
+   - Gejagte werden **30 Sekunden vorher** gewarnt.
+   - Die Jäger sehen den letzten Ping als roten Punkt und die vorherigen Pings als blasse Punkte. Dazu sehen sie den Live-Standort ihrer Mit-Jäger.
+   - Die Gejagten sehen die Jäger **nicht**.
+4. **LIVE-Ping:** In zwei Fällen sehen die Jäger einen Gejagten **live**. Sein Standort wird dann alle paar Sekunden aktualisiert und erscheint als großer pinker Punkt „🔴 LIVE“.
+   - **Zone verlassen:** automatisch, solange er außerhalb der Zone ist.
+   - **Regelverstoß:** Ein Jäger oder der Spielleiter tippt beim Gejagten auf „⚠️ Verstoß“ und kann einen Grund angeben. Danach ist der Gejagte für die eingestellte Strafzeit live sichtbar. Ein weiterer Verstoß verlängert die Strafe.
+   - Der Gejagte wird per Vibration und Hinweis informiert, dass er live sichtbar ist.
+5. **Fangen:** Ein Jäger **berührt** einen Gejagten. Der Gejagte zeigt seinen **Fang-Code** aus der App, und der Jäger tippt ihn auf „Gefangen!“ ein. Gefangene Gejagte sind raus.
+6. **Ende:**
+   - Sind alle Gejagten gefangen, **gewinnen die Jäger**.
+   - Läuft die Jagdzeit ab und ist noch mindestens ein Gejagter frei, **gewinnen die Gejagten**.
+
+## Fair-Play
+- Die App muss bei Gejagten **geöffnet** bleiben, sonst kann kein Ping gesendet werden. Verpasst jemand einen Ping, sehen die Jäger die Warnung „Ping überfällig“.
+- Keine Verstecke in Privatwohnungen oder auf gesperrten Grundstücken.
+- Keine Fahrzeuge (Auto, Fahrrad, Roller, ÖPNV), nur zu Fuß.
+- Im Straßenverkehr hat Sicherheit immer Vorrang vor dem Spiel.
+
+## Geplant für später
+- Missionen für die Gejagten
+- Sonderregeln (z. B. Speedhunts, Joker, Anti-Team-Radius, Max-Zeit an einem Ort)

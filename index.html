@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0d12">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Jagdzone">
+  <title>Jagdzone</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+<main>
+  <!-- Laden -->
+  <section id="screen-loading" class="screen">
+    <p class="muted center" style="margin-top:40vh">Lade …</p>
+  </section>
+
+  <!-- Einrichtung fehlt -->
+  <section id="screen-setup" class="screen" hidden>
+    <header class="hero"><div class="logo">◎</div><h1>Jagdzone</h1></header>
+    <div class="alert" id="setup-msg">Die App ist noch nicht mit einer Datenbank verbunden.</div>
+    <p>Trage deine Firebase-Daten in <code>js/config.js</code> ein. Die Schritt-für-Schritt-Anleitung steht in der <code>README.md</code>.</p>
+  </section>
+
+  <!-- Startbildschirm -->
+  <section id="screen-home" class="screen" hidden>
+    <header class="hero">
+      <div class="logo">◎</div>
+      <h1>Jagdzone</h1>
+      <p class="muted">Das Live-Fangspiel in deiner Stadt</p>
+    </header>
+    <label>Dein Name
+      <input id="h-name" maxlength="20" autocomplete="nickname" placeholder="z. B. Alex">
+    </label>
+    <button class="btn primary big" data-act="create">Neues Spiel erstellen</button>
+    <div class="divider"><span>oder einem Spiel beitreten</span></div>
+    <label>Spiel-Code
+      <input id="h-code" class="code-input" maxlength="4" autocapitalize="characters" autocomplete="off" placeholder="ABCD">
+    </label>
+    <button class="btn big" data-act="join">Beitreten</button>
+
+    <details class="card rules">
+      <summary><b>Spielregeln</b></summary>
+      <ol>
+        <li><b>Rollen:</b> Mindestens 4 Spieler. Der Spielleiter teilt sie in <b>Jäger</b> und <b>Gejagte</b> auf (z. B. 1 Jäger und 3 Gejagte).</li>
+        <li><b>Spielzone:</b> Der Spielleiter legt auf der Karte einen Kreis fest. Alle sehen ihn. Wer ihn verlässt, ist für die Jäger <b>LIVE sichtbar</b>, bis er wieder drin ist.</li>
+        <li><b>Regelverstoß:</b> Jäger oder Spielleiter können einen Verstoß melden. Der Gejagte ist dann für die eingestellte Strafzeit <b>LIVE sichtbar</b>.</li>
+        <li><b>Vorsprung:</b> Die Gejagten laufen zuerst los. Die Jäger warten am Start, bis der Timer abläuft.</li>
+        <li><b>Pings:</b> In festen Abständen wird der Standort jedes Gejagten an die Jäger gesendet. Gejagte werden 30 Sekunden vorher gewarnt. Die App muss dabei geöffnet sein.</li>
+        <li><b>Fangen:</b> Ein Jäger berührt einen Gejagten. Der Gejagte zeigt seinen <b>Fang-Code</b>, der Jäger gibt ihn ein.</li>
+        <li><b>Sieg:</b> Sind alle Gejagten gefangen, gewinnen die Jäger. Ist die Zeit um und noch jemand frei, gewinnen die Gejagten.</li>
+      </ol>
+    </details>
+  </section>
+
+  <!-- Lobby -->
+  <section id="screen-lobby" class="screen" hidden>
+    <div class="row between">
+      <div>
+        <div class="muted small">Spiel-Code</div>
+        <div id="l-code" class="big-code"></div>
+      </div>
+      <button class="btn small" data-act="share">📨 Einladen</button>
+    </div>
+
+    <h3>Spieler <span id="l-counts" class="muted small"></span></h3>
+    <ul id="l-players" class="list"></ul>
+    <div id="l-hostctl" class="row">
+      <select id="l-hunters" aria-label="Anzahl Jäger"></select>
+      <button class="btn small" data-act="randomRoles">🎲 Rollen zufällig verteilen</button>
+      <button class="btn small" data-act="addBot">🤖 Bot hinzufügen</button>
+      <p id="l-botstatus" class="muted small" style="width:100%;margin:0"></p>
+      <p class="muted small" style="width:100%;margin:0">Tippe auf eine Rolle, um sie zu wechseln. Bots sind zum Alleine-Testen: Sie laufen nur, solange dein Handy die App offen hat.</p>
+    </div>
+
+    <h3>Spielzone</h3>
+    <p id="l-zonehint" class="muted small"></p>
+    <div class="map-slot"></div>
+    <div id="l-zonectl" class="stack">
+      <div class="row between"><span>Radius</span><strong id="l-radius-label"></strong></div>
+      <input type="range" id="l-radius" min="100" max="10000" step="50" value="500">
+      <button class="btn small" data-act="myLocZone">📍 Mein Standort als Mitte</button>
+    </div>
+
+    <h3>Einstellungen</h3>
+    <div class="grid2">
+      <label>Jagdzeit (min)<input type="number" id="s-durationMin" inputmode="numeric" min="5" max="1440"></label>
+      <label>Vorsprung (min)<input type="number" id="s-headStartMin" inputmode="numeric" min="0" max="60"></label>
+      <label>Ping alle (min)<input type="number" id="s-pingIntervalMin" inputmode="numeric" min="1" max="60"></label>
+      <label>Strafe: LIVE für (min)<input type="number" id="s-penaltyMin" inputmode="numeric" min="1" max="60"></label>
+    </div>
+
+    <div id="l-start" class="stack"></div>
+    <button class="btn ghost" data-act="leave">Spiel verlassen</button>
+  </section>
+
+  <!-- Spiel -->
+  <section id="screen-game" class="screen" hidden>
+    <div class="topbar">
+      <span id="g-role" class="badge"></span>
+      <div class="timer-block">
+        <div id="g-phase" class="muted small"></div>
+        <div id="g-timer" class="timer"></div>
+      </div>
+    </div>
+    <div id="g-ping" class="pingbar"></div>
+    <div class="map-slot game"></div>
+    <div id="g-info" class="stack"></div>
+    <div id="g-actions" class="stack"></div>
+    <div class="row">
+      <button class="btn small ghost" id="g-wake" data-act="wake">🔅 Bildschirm anlassen</button>
+      <button class="btn small ghost" data-act="recenter">🎯 Zone zeigen</button>
+    </div>
+    <div id="g-host"></div>
+    <button class="btn ghost small" data-act="leave">Spiel verlassen</button>
+  </section>
+
+  <!-- Ende -->
+  <section id="screen-end" class="screen" hidden>
+    <h1 id="e-title" class="winner"></h1>
+    <div id="e-list"></div>
+    <div id="e-actions" class="stack"></div>
+  </section>
+</main>
+
+<div id="map"></div>
+<div id="toast" hidden></div>
+</body>
+</html>
