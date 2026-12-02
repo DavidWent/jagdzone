@@ -7,6 +7,8 @@ const MIN_PLAYERS = 4;
 const COLORS = { hunter: '#0a84ff', runner: '#30d158', ping: '#ff453a', live: '#ff2d55' };
 const DEFAULT_SETTINGS = { durationMin: 60, headStartMin: 5, pingIntervalMin: 5, penaltyMin: 5 };
 const LIMITS = { durationMin: [5, 1440], headStartMin: [0, 60], pingIntervalMin: [1, 60], penaltyMin: [1, 60] };
+// Jeder Spieler bekommt eine eigene Farbe (gut unterscheidbar auf der Karte)
+const PALETTE = ['#ff453a', '#30d158', '#0a84ff', '#ff9f0a', '#bf5af2', '#64d2ff', '#ffd60a', '#ff375f', '#5e5ce6', '#a2845e', '#00c7be', '#ff6b9a'];
 const LIVE_WRITE_MS = 3000;   // so oft sendet ein Gejagter im Live-Modus seinen Standort
 const LIVE_STALE_MS = 30000;  // älter = "Signal weg"
 
@@ -68,7 +70,7 @@ const S = {
   sent: new Set(), warnedFor: null, lastLiveWrite: 0,
   isLive: false, liveReason: null, lastRunnerLive: 0,
   seenPing: {}, seenLive: new Set(), finishing: false,
-  bots: {}, lastBotTick: 0, botWrites: {},
+  bots: {}, lastBotTick: 0, botWrites: {}, focus: null,
   wake: null, wantWake: false,
 };
 store.set('jz.pid', S.pid);
@@ -86,6 +88,17 @@ const hunters = () => players().filter((p) => p.role === 'hunter');
 const me = () => S.game?.players?.[S.pid];
 const isHost = () => S.game?.hostId === S.pid;
 const nameOf = (id) => S.game?.players?.[id]?.name || 'Unbekannt';
+function colorOf(id) {
+  const p = S.game?.players?.[id];
+  if (p?.color) return p.color;
+  const i = players().findIndex((x) => x.id === id);
+  return PALETTE[Math.max(0, i) % PALETTE.length];
+}
+function freeColor(game) {
+  const used = new Set(Object.values(game?.players || {}).map((p) => p.color));
+  return PALETTE.find((c) => !used.has(c)) || PALETTE[Math.floor(Math.random() * PALETTE.length)];
+}
+const dot = (id) => `<span class="dot" style="background:${colorOf(id)}"></span>`;
 
 function times() {
   const g = S.game, s = { ...DEFAULT_SETTINGS, ...(g.settings || {}) };
@@ -163,7 +176,7 @@ function renderLobby() {
       : `<span class="badge ${p.role}">${role}</span>`;
     const kick = host && p.id !== S.pid
       ? `<button class="icon-btn" data-act="kick" data-id="${esc(p.id)}" aria-label="Entfernen">✕</button>` : '';
-    return `<li><span class="name">${g.hostId === p.id ? '👑 ' : ''}${p.bot ? '🤖 ' : ''}${esc(p.name)}${p.id === S.pid ? ' <span class="muted">(Du)</span>' : ''}</span>${roleEl}${kick}</li>`;
+    return `<li>${dot(p.id)}<span class="name">${g.hostId === p.id ? '👑 ' : ''}${p.bot ? '🤖 ' : ''}${esc(p.name)}${p.id === S.pid ? ' <span class="muted">(Du)</span>' : ''}</span>${roleEl}${kick}</li>`;
   }).join(''));
 
   $('#l-hostctl').hidden = !host;
@@ -297,9 +310,14 @@ function hunterInfo(t, head) {
       btn = penaltyButton(p);
       if (p.bot) status += ` · <span class="muted">Test-Code ${esc(p.catchCode)}</span>`;
     }
-    return `<li><div class="grow"><div class="name">${p.caught ? '❌' : (p.bot ? '🤖' : '🏃')} ${esc(p.name)}</div><div class="small">${status}</div></div>${btn}</li>`;
+    const focused = S.focus === p.id;
+    const dimmed = S.focus && !focused;
+    return `<li class="tap${focused ? ' focused' : ''}${dimmed ? ' dimmed' : ''}" data-act="focus" data-id="${esc(p.id)}" style="--c:${colorOf(p.id)}">${dot(p.id)}<div class="grow"><div class="name">${p.caught ? '❌' : (p.bot ? '🤖' : '🏃')} ${esc(p.name)}</div><div class="small">${status}</div></div>${btn}</li>`;
   }).join('');
-  return `<ul class="list">${rows}</ul>`;
+  const head2 = S.focus
+    ? `<div class="row between focusbar"><span>👁 Nur <b>${esc(nameOf(S.focus))}</b> + Bewegungsverlauf</span><button class="btn small" data-act="focus" data-id="">Alle anzeigen</button></div>`
+    : '<p class="muted small" style="margin:0">Tippe auf einen Gejagten, um nur ihn und seinen Bewegungsverlauf zu sehen.</p>';
+  return `${head2}<ul class="list">${rows}</ul>`;
 }
 
 function penaltyButton(p) {
@@ -363,30 +381,47 @@ function updateMap() {
   const keep = new Set();
   if (S.pos) {
     keep.add('me');
-    S.map.setMarker('me', S.pos, { color: COLORS[m.role] || COLORS.runner, label: 'Du', size: 8, z: 10 });
+    S.map.setMarker('me', S.pos, { color: colorOf(S.pid), label: 'Du', size: 8, z: 10 });
   }
   if (g.status === 'running' && m.role === 'hunter') {
     for (const p of hunters()) {
       const live = g.live?.[p.id];
       if (p.id === S.pid || !live) continue;
       keep.add(`h-${p.id}`);
-      S.map.setMarker(`h-${p.id}`, live, { color: COLORS.hunter, label: p.name, size: 7, z: 5 });
+      S.map.setMarker(`h-${p.id}`, live, { color: colorOf(p.id), label: `🎯 ${p.name}`, size: 7, z: 5 });
     }
+    if (S.focus && g.players?.[S.focus]?.caught) S.focus = null;
     for (const p of runners()) {
       if (p.caught) continue;
+      if (S.focus && S.focus !== p.id) continue; // Fokus: nur diesen Gejagten zeigen
+      const color = colorOf(p.id), focused = S.focus === p.id;
+      const click = () => actions.focus({ id: p.id });
       const lv = g.livepos?.[p.id];
+      const pings = pingsOf(p.id);
       if (lv) {
         keep.add(`lv-${p.id}`);
         const stale = t - lv.t > LIVE_STALE_MS;
-        S.map.setMarker(`lv-${p.id}`, lv, { color: COLORS.live, label: `🔴 ${p.name} LIVE${stale ? ' (?)' : ''}`, size: 11, z: 9 });
+        S.map.setMarker(`lv-${p.id}`, lv, { color, label: `🔴 ${p.name} LIVE${stale ? ' (?)' : ''}`, size: 11, z: 9, onClick: click });
       }
-      pingsOf(p.id).slice(0, 5).forEach((ping, i) => {
-        const id = `r-${p.id}-${i}`;
+      // Fokus: alle Pings + Linie (Bewegungsverlauf), sonst nur der letzte (+4 blasse davor)
+      const shown = focused ? pings : pings.slice(0, 5);
+      shown.forEach((ping, i) => {
+        const id = `r-${p.id}-${ping.key}`;
         keep.add(id);
-        S.map.setMarker(id, ping, i === 0 && !lv
-          ? { color: COLORS.ping, label: `${p.name} · ${ago(ping.t, t)}`, size: 9, z: 8 }
-          : { color: COLORS.ping, size: 5, opacity: 0.35, z: 2 });
+        const newest = i === 0 && !lv;
+        const oldest = focused && i === shown.length - 1 && i > 0;
+        S.map.setMarker(id, ping, newest
+          ? { color, label: `${p.name} · ${ago(ping.t, t)}`, size: 9, z: 8, onClick: click }
+          : { color, label: oldest ? `Start ${clock(ping.t)}` : null, size: focused ? 5 : 4, opacity: focused ? 0.75 : 0.35, z: 2, onClick: click });
       });
+      if (focused) {
+        const path = pings.slice().reverse().map((x) => ({ lat: x.lat, lng: x.lng }));
+        if (lv) path.push({ lat: lv.lat, lng: lv.lng });
+        if (path.length > 1) {
+          keep.add(`trail-${p.id}`);
+          S.map.setLine(`trail-${p.id}`, path, { color });
+        }
+      }
     }
   }
   S.map.prune(keep);
@@ -600,7 +635,12 @@ function botTick(t) {
   for (const b of bots) {
     let st = S.bots[b.id];
     if (!st) {
-      const from = knownPos(b.id) || start;
+      let from = knownPos(b.id);
+      if (!from) {
+        // Gejagte starten 40–150 m verstreut um den Start, Jäger direkt am Start
+        from = { lat: start.lat, lng: start.lng };
+        if (b.role === 'runner') moveBy(from, 40 + Math.random() * 110, Math.random() * 2 * Math.PI);
+      }
       st = S.bots[b.id] = roads.graph ? new RoadMover(roads.graph, from) : new FreeMover(from);
       st.chased = null;
     }
@@ -622,9 +662,13 @@ function botTick(t) {
             lat: st.lat, lng: st.lng, acc: 10, t: S.fb.serverTimestamp(), kind: 'regular', k, late: false,
           }).catch(() => S.sent.delete(sentKey));
         }
-        if (activePenalty(b.id, t)) {
-          throttledBotWrite(`lv-${b.id}`, LIVE_WRITE_MS, () => S.fb.set(r(gp(`livepos/${b.id}`)), {
-            lat: st.lat, lng: st.lng, acc: 10, t: S.fb.serverTimestamp(), reason: 'penalty',
+        // Live-Ping wie bei echten Gejagten: Zone verlassen oder Strafe wegen Regelverstoß
+        const outside = dist(st, z) > z.radius;
+        const reason = outside ? 'zone' : (activePenalty(b.id, t) ? 'penalty' : null);
+        if (reason) {
+          const changed = S.game.livepos?.[b.id]?.reason !== reason;
+          throttledBotWrite(`lv-${b.id}`, changed ? 0 : LIVE_WRITE_MS, () => S.fb.set(r(gp(`livepos/${b.id}`)), {
+            lat: st.lat, lng: st.lng, acc: 10, t: S.fb.serverTimestamp(), reason,
           }));
         } else if (S.game.livepos?.[b.id]) {
           S.fb.remove(r(gp(`livepos/${b.id}`))).catch(() => {});
@@ -696,7 +740,7 @@ function onGameChange() {
   if (st !== S.lastStatus) {
     if (st === 'lobby') {
       S.sent.clear(); S.warnedFor = null; S.seenPing = {}; S.seenLive = new Set(); S.fittedKey = null;
-      S.bots = {}; S.botWrites = {};
+      S.bots = {}; S.botWrites = {}; S.focus = null;
       S.isLive = false; S.liveReason = null;
     }
     if (st === 'running' && S.map && S.game.zone) S.map.fitZone(S.game.zone);
@@ -758,7 +802,7 @@ const actions = {
     }
     await S.fb.set(S.fb.ref(S.db, `games/${code}`), {
       hostId: S.pid, status: 'lobby', createdAt: S.fb.serverTimestamp(), settings: DEFAULT_SETTINGS,
-      players: { [S.pid]: { name, role: 'runner', joinedAt: S.fb.serverTimestamp(), catchCode: await newCatchCode(null), caught: false } },
+      players: { [S.pid]: { name, role: 'runner', color: PALETTE[0], joinedAt: S.fb.serverTimestamp(), catchCode: await newCatchCode(null), caught: false } },
     });
     subscribe(code);
   },
@@ -774,7 +818,7 @@ const actions = {
     if (!g.players?.[S.pid]) {
       if (g.status !== 'lobby') { toast('Dieses Spiel läuft schon – Beitreten nicht mehr möglich.'); return; }
       await S.fb.set(S.fb.ref(S.db, `games/${code}/players/${S.pid}`), {
-        name, role: 'runner', joinedAt: S.fb.serverTimestamp(), catchCode: await newCatchCode(g), caught: false,
+        name, role: 'runner', color: freeColor(g), joinedAt: S.fb.serverTimestamp(), catchCode: await newCatchCode(g), caught: false,
       });
     } else {
       await S.fb.update(S.fb.ref(S.db, `games/${code}/players/${S.pid}`), { name });
@@ -808,7 +852,7 @@ const actions = {
     const n = players().filter((p) => p.bot).length + 1;
     const id = `bot_${randomId(8)}`;
     await S.fb.set(r(gp(`players/${id}`)), {
-      name: `Bot ${n}`, role: 'runner', bot: true, joinedAt: S.fb.serverTimestamp(),
+      name: `Bot ${n}`, role: 'runner', bot: true, color: freeColor(S.game), joinedAt: S.fb.serverTimestamp(),
       catchCode: await newCatchCode(S.game), caught: false,
     });
   },
@@ -852,6 +896,17 @@ const actions = {
     await S.fb.update(r(gp(`players/${target.id}`)), { caught: true, caughtAt: now(), caughtBy: S.pid });
     vibrate([100, 50, 100, 50, 300]);
     toast(`🎯 ${target.name} gefangen!`);
+  },
+
+  focus({ id }) {
+    S.focus = id && S.focus !== id ? id : null;
+    if (S.focus && S.map) {
+      const pts = pingsOf(S.focus).map((x) => ({ lat: x.lat, lng: x.lng }));
+      const lv = S.game.livepos?.[S.focus];
+      if (lv) pts.push({ lat: lv.lat, lng: lv.lng });
+      if (pts.length) S.map.fitPoints(pts);
+    }
+    if (S.game?.status === 'running') renderGame();
   },
 
   async penalty({ id }) {

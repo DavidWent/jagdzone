@@ -42,6 +42,7 @@ class LeafletView {
       attribution: '© OpenStreetMap',
     }).addTo(this.map);
     this.markers = new Map();
+    this.lines = new Map();
     this.zone = null;
   }
   onClick(cb) {
@@ -73,7 +74,8 @@ class LeafletView {
     };
     let m = this.markers.get(id);
     if (!m) {
-      m = L.circleMarker([p.lat, p.lng], { ...style, interactive: false }).addTo(this.map);
+      m = L.circleMarker([p.lat, p.lng], { ...style, interactive: !!o.onClick, bubblingMouseEvents: false }).addTo(this.map);
+      m.on('click', () => m._jzClick?.());
       this.markers.set(id, m);
     } else {
       m.setLatLng([p.lat, p.lng]);
@@ -85,11 +87,26 @@ class LeafletView {
     } else if (m.getTooltip()) {
       m.unbindTooltip();
     }
+    m._jzClick = o.onClick || null;
     if (o.z) m.bringToFront();
+  }
+  setLine(id, pts, o = {}) {
+    const ll = pts.map((p) => [p.lat, p.lng]);
+    const style = { color: o.color || '#fff', weight: 3, opacity: 0.85, dashArray: '6 6', interactive: false };
+    let l = this.lines.get(id);
+    if (!l) { l = L.polyline(ll, style).addTo(this.map); this.lines.set(id, l); l.bringToBack(); }
+    else { l.setLatLngs(ll); l.setStyle(style); }
+  }
+  fitPoints(pts) {
+    if (pts.length === 1) { this.map.setView([pts[0].lat, pts[0].lng], 17); return; }
+    this.map.fitBounds(L.latLngBounds(pts.map((p) => [p.lat, p.lng])).pad(0.25));
   }
   prune(keep) {
     for (const [id, m] of this.markers) {
       if (!keep.has(id)) { m.remove(); this.markers.delete(id); }
+    }
+    for (const [id, l] of this.lines) {
+      if (!keep.has(id)) { l.remove(); this.lines.delete(id); }
     }
   }
   setView(p, zoom) {
@@ -106,6 +123,7 @@ class GoogleView {
       center: ll(center), zoom, disableDefaultUI: true, zoomControl: true, clickableIcons: false, gestureHandling: 'greedy',
     });
     this.markers = new Map();
+    this.lines = new Map();
     this.zone = null;
   }
   onClick(cb) {
@@ -140,18 +158,38 @@ class GoogleView {
     const label = o.label ? { text: o.label, color: '#111', fontSize: '12px', fontWeight: '700' } : null;
     let m = this.markers.get(id);
     if (!m) {
-      m = new google.maps.Marker({ map: this.map, position: ll(p), icon, label, clickable: false, zIndex: o.z || 1 });
+      m = new google.maps.Marker({ map: this.map, position: ll(p), icon, label, clickable: !!o.onClick, zIndex: o.z || 1 });
+      m.addListener('click', () => m._jzClick?.());
       this.markers.set(id, m);
     } else {
       m.setPosition(ll(p));
       m.setIcon(icon);
       m.setLabel(label);
       m.setZIndex(o.z || 1);
+      m.setClickable(!!o.onClick);
     }
+    m._jzClick = o.onClick || null;
+  }
+  setLine(id, pts, o = {}) {
+    const path = pts.map(ll);
+    const dash = { path: 'M 0,-1 0,1', strokeOpacity: 0.9, strokeWeight: 3, scale: 3 };
+    const opts = { path, strokeColor: o.color || '#fff', strokeOpacity: 0, icons: [{ icon: dash, offset: '0', repeat: '14px' }], clickable: false, zIndex: 0 };
+    let l = this.lines.get(id);
+    if (!l) { l = new google.maps.Polyline({ ...opts, map: this.map }); this.lines.set(id, l); }
+    else l.setOptions(opts);
+  }
+  fitPoints(pts) {
+    if (pts.length === 1) { this.map.setCenter(ll(pts[0])); this.map.setZoom(17); return; }
+    const b = new google.maps.LatLngBounds();
+    pts.forEach((p) => b.extend(ll(p)));
+    this.map.fitBounds(b, 40);
   }
   prune(keep) {
     for (const [id, m] of this.markers) {
       if (!keep.has(id)) { m.setMap(null); this.markers.delete(id); }
+    }
+    for (const [id, l] of this.lines) {
+      if (!keep.has(id)) { l.setMap(null); this.lines.delete(id); }
     }
   }
   setView(p, zoom) {

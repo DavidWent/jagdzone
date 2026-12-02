@@ -133,3 +133,9 @@ body > #map { display: none; }
   box-shadow: 0 8px 30px rgba(0,0,0,.45); width: max-content; max-width: calc(100% - 32px); z-index: 9999;
 }
 #toast[hidden] { display: none; }
+
+.dot { width: 12px; height: 12px; border-radius: 50%; flex: 0 0 12px; border: 2px solid rgba(255,255,255,.85); }
+.list li.tap { cursor: pointer; }
+.list li.focused { border-color: var(--c); box-shadow: inset 4px 0 0 var(--c); background: #1b2030; }
+.list li.dimmed { opacity: .5; }
+.focusbar { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 8px 8px 8px 12px; font-size: 14px; }
