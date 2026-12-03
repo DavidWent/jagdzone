@@ -3,6 +3,7 @@ import { createMap } from './map.js';
 import { loadRoadGraph, RoadMover, FreeMover, moveBy, bearing } from './roads.js';
 import {
   CHALLENGES, RUNNER_JOKERS, HUNTER_JOKERS, PHOTO_TASKS, X, mergeExtras, randomRunnerJoker, directionName, compressImage,
+  PARTY_RULES, PARTY_UNITS, PARTY_TASKS, FINALE_ARRIVE_M, drinkLabel, mergeParty,
 } from './extras.js';
 
 const FB_VERSION = '10.12.2';
@@ -86,6 +87,7 @@ const S = {
   chProg: {}, chDone: new Set(), chClosing: null, chSpawning: false,
   posHist: [], radarUntil: 0, pickFake: null, pickSpeed: false, lastWarn: 0,
   seenEvents: null, seenJokers: null,
+  seenDrinks: null, prevCaught: {}, prevLive: null, pickTarget: false,
   wake: null, wantWake: false,
 };
 store.set('jz.pid', S.pid);
@@ -202,7 +204,7 @@ function notifyJokers() {
 function awardJokers(pid, n) {
   const ex = extras(), upd = {};
   for (let i = 0; i < n; i++) {
-    const type = randomRunnerJoker(ex);
+    const type = randomRunnerJoker(ex, partyOn());
     if (type) upd[`jokers/${pid}/${randomId(8)}`] = { type, at: now() };
   }
   if (Object.keys(upd).length) S.fb.update(r(gp()), upd).catch(() => {});
@@ -236,6 +238,81 @@ function randomZonePoint(minF, maxF) {
     if (dist(n, z) <= z.radius * 0.9) return { lat: n.lat, lng: n.lng };
   }
   return { lat: z.lat, lng: z.lng };
+}
+
+// ---------- Partymodus: Helfer ----------
+const party = () => mergeParty(S.game?.settings?.party);
+const partyOn = () => party().on;
+const isImg = (s) => /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(s || '');
+function finaleInfo(t) {
+  const pa = party();
+  if (!pa.on || !pa.target || !S.game?.startAt) return null;
+  const { huntAt, endAt } = times();
+  const at = Math.max(huntAt, endAt - pa.finaleMin * 60000);
+  return { at, target: pa.target, active: t >= at && t < endAt };
+}
+const isFinale = (t) => !!finaleInfo(t)?.active;
+const arrived = (pid) => !!S.game?.arrivals?.[pid];
+const pitstopActive = (t) => { const ch = activeCh(); return ch?.type === 'pitstop' && t >= ch.startedAt && t < ch.endsAt; };
+// Warum darf dieser Gejagte gerade nicht gefangen werden? (null = darf)
+function catchBlock(pid, t) {
+  const sl = shieldLeft(pid, t);
+  if (sl > 0) return `🛡️ ${nameOf(pid)} hat ein Schutzschild (noch ${fmt(sl)}) – nicht fangbar!`;
+  if (isFinale(t) && arrived(pid)) return `🪩 ${nameOf(pid)} ist schon am Zielort – dort ist man sicher!`;
+  if (pitstopActive(t)) return '⛽ Tankstopp – gerade wird niemand gefangen!';
+  return null;
+}
+function ruleAmt(key) {
+  const pa = party();
+  return pa.on && pa.rules[key] ? PARTY_RULES[key].amt[pa.unit] : 0;
+}
+// Trink-Befehl an einen Spieler (mit Wasser-Joker und Stunden-Limit)
+async function giveDrink(pid, n, reason, from = null) {
+  const pa = party();
+  if (!pa.on || !n || !S.game?.players?.[pid]) return;
+  const t = now();
+  let water = false, why = '';
+  if (effectsOf(pid).water) {
+    water = true; why = 'Wasser-Joker';
+    S.fb.remove(r(gp(`effects/${pid}/water`))).catch(() => {});
+  }
+  const lastHour = Object.values(S.game.drinkLog || {})
+    .filter((d) => d.to === pid && !d.water && t - d.at < 3600000).reduce((a, d) => a + d.n, 0);
+  if (!water && lastHour + n > pa.limit) { water = true; why = 'Stunden-Limit erreicht'; }
+  await S.fb.push(r(gp('drinkLog')), { to: pid, n, reason, from, at: t, water, why, unit: pa.unit });
+  if (!water) await S.fb.runTransaction(r(gp(`drinks/${pid}`)), (c) => (c || 0) + n);
+}
+function drinkRule(key, pid, reason) {
+  const n = ruleAmt(key);
+  if (n) giveDrink(pid, n, reason).catch(() => {});
+}
+// Regel, bei der jemand Schlücke verteilen darf. Bots verteilen zufällig.
+function giveRule(key, giverId, reason, targets) {
+  const n = ruleAmt(key), giver = S.game.players?.[giverId];
+  if (!n || !giver) return;
+  if (giver.bot) {
+    const pool = (targets === 'hunters' ? hunters() : players()).filter((x) => x.id !== giverId);
+    const to = pool[Math.floor(Math.random() * pool.length)];
+    if (to) giveDrink(to.id, n, `${reason} – von ${giver.name}`, giverId).catch(() => {});
+    return;
+  }
+  S.fb.push(r(gp(`give/${giverId}`)), { n, reason, targets, at: now() }).catch(() => {});
+}
+function notifyDrinks() {
+  const log = S.game?.drinkLog || {}, keys = Object.keys(log);
+  if (!S.seenDrinks) { S.seenDrinks = new Set(keys); return; }
+  const pa = party();
+  for (const k of keys) {
+    if (S.seenDrinks.has(k)) continue;
+    S.seenDrinks.add(k);
+    const d = log[k], amount = drinkLabel(d.n, d.unit || pa.unit);
+    if (d.to === S.pid) {
+      toast(d.water ? `💧 ${amount} WASSER statt Alkohol (${d.why}) – ${d.reason}` : `🍺 ${amount} trinken${me()?.nonAlc ? ' (alkoholfrei)' : ''}! – ${d.reason}`);
+      vibrate([300, 100, 300]);
+    } else if (d.from === S.pid) {
+      toast(`🍻 ${nameOf(d.to)} trinkt ${amount}`);
+    }
+  }
 }
 
 // ---------- Bildschirme ----------
@@ -275,7 +352,7 @@ function renderLobby() {
       : `<span class="badge ${p.role}">${role}</span>`;
     const kick = host && p.id !== S.pid
       ? `<button class="icon-btn" data-act="kick" data-id="${esc(p.id)}" aria-label="Entfernen">✕</button>` : '';
-    return `<li>${dot(p.id)}<span class="name">${g.hostId === p.id ? '👑 ' : ''}${p.bot ? '🤖 ' : ''}${esc(p.name)}${p.id === S.pid ? ' <span class="muted">(Du)</span>' : ''}</span>${roleEl}${kick}</li>`;
+    return `<li>${dot(p.id)}<span class="name">${g.hostId === p.id ? '👑 ' : ''}${p.bot ? '🤖 ' : ''}${esc(p.name)}${p.id === S.pid ? ' <span class="muted">(Du)</span>' : ''}${partyBadge(p)}</span>${roleEl}${kick}</li>`;
   }).join(''));
 
   $('#l-hostctl').hidden = !host;
@@ -307,6 +384,7 @@ function renderLobby() {
   }
 
   renderExtrasLobby(host);
+  renderPartyLobby(host);
 
   if (host) {
     const probs = startProblems();
@@ -338,8 +416,8 @@ function renderExtrasLobby(host) {
       <button class="btn small" data-act="hjCount" data-key="${key}" data-delta="1" aria-label="mehr">+</button></span></div>`;
   };
   const none = '<p class="muted small">– keine –</p>';
-  const chs = Object.entries(CHALLENGES).map(([k, v]) => row('ch', k, v, ex.ch[k])).join('') || none;
-  const rjs = Object.entries(RUNNER_JOKERS).map(([k, v]) => row('rj', k, v, ex.rj[k])).join('') || none;
+  const chs = Object.entries(CHALLENGES).filter(([, v]) => !v.party).map(([k, v]) => row('ch', k, v, ex.ch[k])).join('') || none;
+  const rjs = Object.entries(RUNNER_JOKERS).filter(([, v]) => !v.party).map(([k, v]) => row('rj', k, v, ex.rj[k])).join('') || none;
   const hjs = Object.entries(HUNTER_JOKERS).map(([k, v]) => hjRow(k, v)).join('') || none;
   const anyCh = Object.values(ex.ch).some(Boolean), anyRj = Object.values(ex.rj).some(Boolean);
   const warn = host && anyCh && !anyRj ? '<p class="warn small">Ohne Gejagten-Joker gibt es für Challenges keine Belohnung (außer „Gefangenen befreien“).</p>' : '';
@@ -354,12 +432,73 @@ function renderExtrasLobby(host) {
   }
 }
 
+function partyBadge(p) {
+  if (!partyOn() || p.bot) return '';
+  return ` <span class="small">${p.adult ? '🔞✓' : '⏳'}${p.nonAlc ? ' 🧃' : ''}</span>`;
+}
+
+// Partymodus-Einstellungen in der Lobby
+function renderPartyLobby(host) {
+  const pa = party(), ex = extras(), m = me(), el = $('#l-party');
+  if (!pa.on) {
+    setHTML(el, host
+      ? `<button class="xrow" data-act="partyToggle"><span class="xicon">🍻</span><span class="xtext"><b>Partymodus einschalten</b>
+        <small>Trink-Regeln, Party-Challenges (z. B. Bar-Foto) und ein Afterparty-Finale an eurer Bar oder eurem Club. Nur für Erwachsene (18+).</small></span><span class="xcheck"></span></button>`
+      : '<p class="muted small" style="margin:0">Partymodus ist aus.</p>');
+    return;
+  }
+  const unit = pa.unit;
+  const stepper = (key, label) => (host
+    ? `<span class="stepper"><button class="btn small" data-act="partyNum" data-key="${key}" data-delta="-1">−</button><b>${label}</b><button class="btn small" data-act="partyNum" data-key="${key}" data-delta="1">+</button></span>`
+    : `<b>${label}</b>`);
+  const ruleRows = Object.entries(PARTY_RULES).map(([k, v]) => {
+    const on = pa.rules[k], amt = v.amt[unit];
+    const label = amt ? `${v.who}: ${drinkLabel(amt, unit)}` : `${v.who} – gilt nur im Schluck-Modus`;
+    const inner = `<span class="xicon">${v.icon}</span><span class="xtext"><b>${esc(v.name)}</b><small>${esc(label)}</small></span>`;
+    if (host) return `<button class="xrow${on && amt ? ' on' : ''}" data-act="partyRule" data-key="${k}">${inner}<span class="xcheck">${on && amt ? '✓' : ''}</span></button>`;
+    return on && amt ? `<div class="xrow on">${inner}</div>` : '';
+  }).join('');
+  const xrow = (group, key, item, on) => {
+    const inner = `<span class="xicon">${item.icon}</span><span class="xtext"><b>${esc(item.name)}</b><small>${esc(item.desc)}</small></span>`;
+    if (host) return `<button class="xrow${on ? ' on' : ''}" data-act="toggleExtra" data-group="${group}" data-key="${key}">${inner}<span class="xcheck">${on ? '✓' : ''}</span></button>`;
+    return on ? `<div class="xrow on">${inner}</div>` : '';
+  };
+  const pch = Object.entries(CHALLENGES).filter(([, v]) => v.party).map(([k, v]) => xrow('ch', k, v, ex.ch[k])).join('');
+  const prj = Object.entries(RUNNER_JOKERS).filter(([, v]) => v.party).map(([k, v]) => xrow('rj', k, v, ex.rj[k])).join('');
+  const finale = host
+    ? `<button class="btn small" data-act="pickTarget">${S.pickTarget ? '👆 Tippe jetzt auf die Karte …' : (pa.target ? '🪩 Zielort ändern' : '🪩 Zielort auf der Karte setzen')}</button>
+       <p class="muted small" style="margin:0">${pa.target ? '✅ Zielort gesetzt – nur du siehst ihn, bis das Finale beginnt.' : 'Ohne Zielort gibt es kein Finale.'}</p>`
+    : `<p class="small" style="margin:0">${pa.target ? '🪩 Der Zielort ist festgelegt – er wird im Finale enthüllt.' : 'Kein Afterparty-Finale festgelegt.'}</p>`;
+  setHTML(el, `
+    ${host ? '<button class="xrow on" data-act="partyToggle"><span class="xicon">🍻</span><span class="xtext"><b>Partymodus ist an</b><small>Antippen zum Ausschalten</small></span><span class="xcheck">✓</span></button>' : ''}
+    <div class="alert small">🔞 Nur ab 18. Im Partymodus wird <b>gegangen, nicht gerannt</b> – angetrunken durch den Verkehr zu sprinten ist gefährlich. Trinkt zwischendurch Wasser. Wer nicht trinken will, spielt alkoholfrei mit.</div>
+    <div class="row">
+      <button class="btn small${m.adult ? ' primary' : ''}" data-act="adultToggle">${m.adult ? '✅ Ich bin 18+' : '🔞 Ich bin 18+ bestätigen'}</button>
+      <button class="btn small${m.nonAlc ? ' primary' : ''}" data-act="nonAlcToggle">${m.nonAlc ? '🧃 Ich trinke alkoholfrei ✓' : '🧃 Ich trinke alkoholfrei'}</button>
+    </div>
+    <div class="row between"><span>Einheit</span>${host
+      ? `<span class="row"><button class="btn small${unit === 'sip' ? ' primary' : ''}" data-act="partyUnit" data-unit="sip">Schlücke</button><button class="btn small${unit === 'shot' ? ' primary' : ''}" data-act="partyUnit" data-unit="shot">Shots</button></span>`
+      : `<b>${PARTY_UNITS[unit].many}</b>`}</div>
+    <div class="row between"><span>Höchstens pro Stunde<br><span class="muted small">darüber gibt's Wasser</span></span>${stepper('limit', drinkLabel(pa.limit, unit))}</div>
+    <h4>🍺 Trink-Regeln</h4>${ruleRows || '<p class="muted small">– keine –</p>'}
+    <h4>🎉 Party-Challenges</h4>${pch || '<p class="muted small">– keine –</p>'}
+    <h4>💧 Party-Joker</h4>${prj || '<p class="muted small">– keine –</p>'}
+    <h4>🪩 Afterparty-Finale</h4>
+    <p class="muted small" style="margin:0">In den letzten Minuten erscheint der Zielort (z. B. euer Club oder eure Bar) für alle. Gejagte sind dort sicher. Wer als Letzter ankommt, gibt eine Runde aus.</p>
+    <div class="row between"><span>Finale dauert</span>${stepper('finaleMin', `${pa.finaleMin} min`)}</div>
+    ${finale}`);
+}
+
 function startProblems() {
   const ps = players(), h = ps.filter((p) => p.role === 'hunter').length, list = [];
   if (ps.length < MIN_PLAYERS) list.push(`Mindestens ${MIN_PLAYERS} Spieler nötig (aktuell ${ps.length})`);
   if (ps.length && h === 0) list.push('Mindestens 1 Jäger festlegen');
   if (ps.length && h === ps.length) list.push('Mindestens 1 Gejagter nötig');
   if (!S.game.zone) list.push('Spielzone auf der Karte festlegen');
+  if (partyOn()) {
+    const open = ps.filter((p) => !p.bot && !p.adult).map((p) => p.name);
+    if (open.length) list.push(`Partymodus: Noch nicht „18+“ bestätigt: ${open.join(', ')}`);
+  }
   return list;
 }
 
@@ -384,6 +523,7 @@ function renderGame() {
   setHTML($('#g-status'), statusHTML(t, hunter, head));
   renderChallengeCard(t, head);
   setHTML($('#g-jokers'), head ? '' : (hunter ? hunterJokersHTML(t) : runnerJokersHTML()));
+  setHTML($('#g-party'), partyPanelHTML(hunter));
   setHTML($('#g-actions'), hunter
     ? (head ? '' : '<button class="btn primary big" data-act="catch">🎯 Gefangen! Code eingeben</button>')
     : (m.caught ? '' : '<button class="btn ghost" data-act="selfCaught">Ich wurde gefangen</button>'));
@@ -469,6 +609,14 @@ function statusHTML(t, hunter, head) {
   if (head) return '';
   const g = S.game, m = me(), out = [];
   const sh = activeSpeed(t), br = activeBearing(t), grace = graceLeft(t);
+  if (pitstopActive(t)) out.push(`⛽ <b>Tankstopp!</b> Niemand wird gefangen – alle bleiben stehen und trinken einen (noch ${fmt(g.ch.endsAt - t)}).`);
+  const fi = finaleInfo(t);
+  if (fi?.active) {
+    out.push(arrived(S.pid)
+      ? '🪩 <b>Du bist am Zielort!</b>' + (m.role === 'runner' && !m.caught ? ' Hier bist du sicher.' : '')
+      : `🪩 <b>Finale!</b> Ab zum Zielort${S.pos ? ` – noch ca. ${fmtDist(Math.round(dist(S.pos, fi.target) / 10) * 10)}` : ''}. Wer zuletzt ankommt, gibt eine Runde aus!`);
+  }
+  if (partyOn() && effectsOf(S.pid).water) out.push('💧 Wasser-Joker aktiv: Dein nächster Trink-Befehl ist Wasser.');
   if (grace > 0) out.push(`🔻 Zone geschrumpft – Gejagte müssen in ${fmt(grace)} drin sein.`);
   if (hunter) {
     if (sh) out.push(`⚡ Speedhunt auf <b>${esc(nameOf(sh.target))}</b>: noch ${fmt(sh.until - t)}`);
@@ -490,28 +638,40 @@ function statusHTML(t, hunter, head) {
 }
 
 // Karte der aktuellen Challenge (Timer & Fortschritt werden extra aktualisiert)
+const PHOTO_TYPES = ['photo', 'cheers', 'barphoto'];
 function renderChallengeCard(t, head) {
   const el = $('#g-challenge'), ch = activeCh(), m = me();
   if (!ch || head) { setHTML(el, ''); return; }
   const c = CHALLENGES[ch.type], hunter = m.role === 'hunter';
   let body, extra = '';
-  if (hunter) {
+  if (ch.type === 'pitstop') {
+    body = esc(c.desc);
+  } else if (hunter) {
     body = {
       checkpoint: 'Die Gejagten laufen zu einem Checkpoint. Der gelbe Kreis zeigt ungefähr, wo er liegt.',
       rescue: 'Ein Gejagter will das Gefängnis 🔒 erreichen und einen Gefangenen befreien. Bewacht es!',
+      barphoto: 'Die Gejagten sollen in einer Bar ein Foto von ihrem Getränk machen – das Foto bekommt ihr hier zu sehen.',
     }[ch.type] || 'Die Gejagten haben gerade eine Challenge.';
   } else if (m.caught) {
     body = 'Deine Mitspieler haben gerade eine Challenge.';
   } else {
-    body = ch.type === 'photo' ? `Fotografiere <b>${esc(ch.task)}</b>. Der Spielleiter bestätigt dein Foto.` : esc(c.desc);
-    if (ch.done?.[S.pid]) body += '<br>✅ <b>Geschafft!</b>';
-    if (ch.type === 'photo' && !ch.done?.[S.pid]) {
-      extra = S.game.photos?.[S.pid]
+    const done = ch.done?.[S.pid], skipped = ch.skipped?.[S.pid];
+    body = ch.type === 'photo' ? `Fotografiere <b>${esc(ch.task)}</b>. Der Spielleiter bestätigt dein Foto.`
+      : ch.type === 'truthdare' ? `Deine Aufgabe: <b>${esc(ch.tasks?.[S.pid] || 'Mach 10 Kniebeugen.')}</b>`
+        : esc(c.desc);
+    if (done) body += '<br>✅ <b>Geschafft!</b>';
+    if (skipped) body += '<br>🍺 Verweigert – du hast getrunken.';
+    if (PHOTO_TYPES.includes(ch.type) && !done) {
+      extra = ch.type !== 'barphoto' && S.game.photos?.[S.pid]
         ? '<p class="muted small">📤 Foto gesendet – wartet auf den Spielleiter …</p>'
-        : '<button class="btn small" data-act="photo">📸 Foto aufnehmen</button>';
+        : `<button class="btn small" data-act="photo">📸 ${ch.type === 'barphoto' ? 'Getränk fotografieren & an die Jäger schicken' : 'Foto aufnehmen'}</button>`;
+    }
+    if (ch.type === 'truthdare' && !done && !skipped) {
+      extra = `<div class="row"><button class="btn small primary" data-act="tdDone">✅ Erledigt</button>
+        <button class="btn small" data-act="tdSkip">🍺 Lieber trinken</button></div>`;
     }
   }
-  setHTML(el, `<div class="card chcard"><div class="row between"><b>${c.icon} Challenge: ${esc(c.name)}</b><span class="chtimer"></span></div>
+  setHTML(el, `<div class="card chcard"><div class="row between"><b>${c.icon} ${c.party ? 'Party-' : ''}Challenge: ${esc(c.name)}</b><span class="chtimer"></span></div>
     <p class="small" style="margin:6px 0 0">${body}</p><div class="small chprog"></div>${extra}</div>`);
   el.querySelector('.chtimer').textContent = `⏳ ${fmt(ch.endsAt - t)}`;
   el.querySelector('.chprog').textContent = hunter || m.caught ? '' : progressText(ch);
@@ -532,6 +692,26 @@ function progressText(ch) {
       return S.pos && target ? `📏 noch ca. ${fmtDist(Math.round(dist(S.pos, target) / 10) * 10)}` : '';
     default: return '';
   }
+}
+
+// Partymodus im Spiel: Schlücke verteilen, Bar-Fotos (Jäger), eigener Zähler
+function partyPanelHTML(hunter) {
+  const pa = party();
+  if (!pa.on) return '';
+  const g = S.game, m = me(), parts = [];
+  for (const [gid, gv] of Object.entries(g.give?.[S.pid] || {})) {
+    const pool = (gv.targets === 'hunters' ? hunters() : players()).filter((p) => p.id !== S.pid);
+    parts.push(`<div class="card give"><b>🍻 Verteile ${drinkLabel(gv.n, pa.unit)}</b> <span class="muted small">– ${esc(gv.reason)}</span>
+      <div class="row" style="margin-top:8px">${pool.map((p) => `<button class="btn small" data-act="giveTo" data-id="${esc(gid)}" data-to="${esc(p.id)}">${dot(p.id)} ${esc(p.name)}</button>`).join('')}</div></div>`);
+  }
+  if (hunter) {
+    const shared = Object.values(g.shared || {}).filter((x) => isImg(x.img)).sort((a, b) => b.at - a.at).slice(0, 3);
+    if (shared.length) {
+      parts.push(`<h3>📸 Bar-Fotos der Gejagten</h3>${shared.map((x) => `<div class="card photo"><b>${esc(nameOf(x.pid))}</b> <span class="muted small">um ${clock(x.at)}</span><img src="${x.img}" alt="Bar-Foto von ${esc(nameOf(x.pid))}"></div>`).join('')}`);
+    }
+  }
+  parts.push(`<p class="muted small center" style="margin:0">🍺 Du hast bisher ${drinkLabel(g.drinks?.[S.pid] || 0, pa.unit)} getrunken${m.nonAlc ? ' (alkoholfrei)' : ''}.</p>`);
+  return parts.join('');
 }
 
 function runnerJokersHTML() {
@@ -578,7 +758,7 @@ function hostTools(head, hunter) {
   let html = '';
   const photos = Object.entries(S.game.photos || {}).filter(([, ph]) => /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(ph.img || ''));
   if (photos.length) {
-    html += `<h3>📸 Fotos prüfen</h3><p class="muted small" style="margin:0">Aufgabe: ${esc(S.game.ch?.task || '–')}</p>${photos.map(([pid, ph]) => `
+    html += `<h3>📸 Fotos prüfen</h3><p class="muted small" style="margin:0">Aufgabe: ${esc(S.game.ch?.type === 'cheers' ? 'Anstoßen mit einer fremden Person' : (S.game.ch?.task || '–'))}</p>${photos.map(([pid, ph]) => `
       <div class="card photo"><b>${esc(nameOf(pid))}</b><img src="${ph.img}" alt="Foto von ${esc(nameOf(pid))}">
       <div class="row"><button class="btn small primary" data-act="photoOk" data-id="${esc(pid)}">✓ Passt</button>
       <button class="btn small ghost danger" data-act="photoNo" data-id="${esc(pid)}">✗ Ablehnen</button></div></div>`).join('')}`;
@@ -607,9 +787,24 @@ function renderEnd() {
   }</span></li>`).join('');
   const hs = hunters().map((p) => `<li><span class="name">${esc(p.name)}</span><span class="small">${
     runners().filter((x) => x.caughtBy === p.id).length} gefangen</span></li>`).join('');
-  setHTML($('#e-list'), `<h3>Gejagte</h3><ul class="list">${rs}</ul><h3>Jäger</h3><ul class="list">${hs}</ul>`);
+  setHTML($('#e-list'), `<h3>Gejagte</h3><ul class="list">${rs}</ul><h3>Jäger</h3><ul class="list">${hs}</ul>${partyEndHTML()}`);
   setHTML($('#e-actions'), `${isHost() ? '<button class="btn primary big" data-act="again">Nochmal spielen (gleiche Gruppe)</button>' : '<p class="muted center">Der Spielleiter kann eine neue Runde starten.</p>'}
     <button class="btn ghost" data-act="leaveNow">Spiel verlassen</button>`);
+}
+
+function partyEndHTML() {
+  const pa = party(), g = S.game;
+  if (!pa.on) return '';
+  let html = '';
+  if (pa.target) {
+    const arr = players().map((p) => ({ p, at: g.arrivals?.[p.id] })).sort((a, b) => (a.at || Infinity) - (b.at || Infinity));
+    const missing = arr.filter((x) => !x.at), last = missing.length ? missing : [arr[arr.length - 1]].filter(Boolean);
+    html += `<h3>🪩 Afterparty-Finale</h3><ul class="list">${arr.map((x, i) => `<li>${dot(x.p.id)}<span class="name">${x.at ? `${i + 1}.` : '–'} ${esc(x.p.name)}</span><span class="small">${x.at ? `angekommen ${clock(x.at)}` : 'nicht angekommen'}</span></li>`).join('')}</ul>`;
+    if (last.length) html += `<p class="winner small">🍻 ${last.map((x) => esc(x.p.name)).join(' & ')} ${last.length > 1 ? 'geben' : 'gibt'} eine Runde aus!</p>`;
+  }
+  const ranking = players().map((p) => ({ p, n: g.drinks?.[p.id] || 0 })).sort((a, b) => b.n - a.n);
+  html += `<h3>🍺 Trinkwertung</h3><ul class="list">${ranking.map((x, i) => `<li>${dot(x.p.id)}<span class="name">${i === 0 && x.n ? '👑 ' : ''}${esc(x.p.name)}${x.p.nonAlc ? ' 🧃' : ''}</span><span class="small">${drinkLabel(x.n, pa.unit)}</span></li>`).join('')}</ul>`;
+  return html;
 }
 
 // ---------- Karte ----------
@@ -714,6 +909,12 @@ function updateMap() {
     const fake = effectsOf(S.pid).fake;
     if (fake) { keep.add('fake-pt'); S.map.setMarker('fake-pt', fake, { color: '#bf5af2', label: '🎭 falscher Ping', size: 7, z: 4 }); }
   }
+  // Afterparty-Zielort: in der Lobby nur für den Spielleiter, im Spiel für alle ab dem Finale
+  const pa = party();
+  if (pa.on && pa.target && ((g.status === 'lobby' && isHost()) || (g.status === 'running' && isFinale(t)))) {
+    keep.add('finale');
+    S.map.setMarker('finale', pa.target, { color: '#ff2d55', label: '🪩 Zielort', size: 11, z: 9 });
+  }
   S.map.prune(keep);
 }
 
@@ -727,11 +928,18 @@ function onMapClick(pt) {
     const id = S.pickFake;
     S.pickFake = null;
     S.fb.update(r(gp()), { [`jokers/${S.pid}/${id}`]: null, [`effects/${S.pid}/fake`]: { lat: pt.lat, lng: pt.lng } }).catch(() => {});
+    drinkRule('joker', S.pid, 'Joker-Preis: Falscher Ping');
     toast('🎭 Falscher Ping gesetzt – er wird beim nächsten Ping gesendet.');
     renderGame();
     return;
   }
   if (S.screen !== 'lobby' || !isHost()) return;
+  if (S.pickTarget) { // Afterparty-Zielort setzen
+    S.pickTarget = false;
+    S.fb.set(r(gp('settings/party/target')), { lat: pt.lat, lng: pt.lng }).catch(() => {});
+    toast('🪩 Zielort gesetzt!');
+    return;
+  }
   const radius = S.game.zone?.radius || Number($('#l-radius').value) || 500;
   S.fb.set(r(gp('zone')), { lat: pt.lat, lng: pt.lng, radius });
 }
@@ -771,6 +979,8 @@ function tick() {
   runnerTick(t);
   botTick(t);
   extrasHostTick(t);
+  partyClientTick(t);
+  partyHostTick(t);
   if (!g.result && !S.finishing) {
     const rs = runners();
     if (t >= endAt) finish('runners');
@@ -798,7 +1008,7 @@ function stopRunnerLive() {
 // sendet er alle paar Sekunden seinen Standort an die Jäger.
 function updateRunnerLive(t) {
   const z = S.game.zone;
-  const outside = !!(z && S.pos && dist(S.pos, z) > z.radius) && graceLeft(t) === 0;
+  const outside = !!(z && S.pos && dist(S.pos, z) > z.radius) && graceLeft(t) === 0 && !isFinale(t);
   const pen = activePenalty(S.pid, t);
   const reason = outside ? 'zone' : (pen ? (pen.kind === 'meet' ? 'meet' : 'penalty') : null);
   if (!reason) {
@@ -959,6 +1169,12 @@ function challengeCheck(pid, pos, t) {
       }
       return;
     }
+    case 'truthdare': {
+      if (g.players?.[pid]?.bot && !ch.done?.[pid] && Math.random() < 0.004) { // Bots erledigen ihre Aufgabe irgendwann
+        completeFor(pid, key, ch, 1, `🎲 ${name} hat die Pflicht-Aufgabe erledigt und bekommt einen Joker!`);
+      }
+      return;
+    }
     default:
   }
 }
@@ -990,8 +1206,8 @@ function extrasHostTick(t) {
   const ch = activeCh();
   if (ch) {
     if (S.chClosing === ch.id) return;
-    let result = null;
-    if ((ch.type === 'checkpoint' || ch.type === 'rescue') && ch.winner) result = `${nameOf(ch.winner)} war erfolgreich`;
+    let result = null, winners = [];
+    if ((ch.type === 'checkpoint' || ch.type === 'rescue') && ch.winner) { result = `${nameOf(ch.winner)} war erfolgreich`; winners = [ch.winner]; }
     if (ch.type === 'meet' && !result) {
       const fresh = Object.entries(ch.present || {})
         .filter(([id, at]) => t - at < 15000 && g.players?.[id] && !g.players[id].caught).map(([id]) => id);
@@ -1001,12 +1217,14 @@ function extrasHostTick(t) {
         S.fb.update(r(gp()), upd).catch(() => {});
         fresh.forEach((id) => awardJokers(id, 1));
         result = `${fresh.map(nameOf).join(' & ')} haben sich getroffen`;
+        winners = fresh;
         announce(`🤝 ${fresh.map(nameOf).join(' & ')} haben sich getroffen – je 1 Joker, aber 1 Minute LIVE sichtbar!`);
       }
     }
     if (!result && t >= ch.endsAt) {
       const done = Object.keys(ch.done || {});
-      result = done.length ? `geschafft: ${done.map(nameOf).join(', ')}` : 'niemand hat es geschafft';
+      winners = done;
+      result = ch.type === 'pitstop' ? 'weiter geht’s!' : (done.length ? `geschafft: ${done.map(nameOf).join(', ')}` : 'niemand hat es geschafft');
       announce(`⌛ Challenge „${CHALLENGES[ch.type].name}“ ist vorbei – ${result}.`, 'runner');
     }
     if (result) {
@@ -1018,21 +1236,96 @@ function extrasHostTick(t) {
       };
       if (ch.type === 'photo') upd.photos = null;
       S.fb.update(r(gp()), upd).catch(() => { S.chClosing = null; });
+      partyOnChallengeClosed(ch, winners);
     }
     return;
   }
+  if (isFinale(t)) return; // im Afterparty-Finale keine neuen Challenges
   const nextAt = g.chNextAt ?? huntAt + X.FIRST_CHALLENGE_MIN * 60000;
-  if (t >= nextAt && !S.chSpawning) spawnChallenge(t, ex, endAt);
+  const fin = finaleInfo(t);
+  if (t >= nextAt && !S.chSpawning) spawnChallenge(t, ex, fin ? fin.at : endAt);
+}
+
+// Für jeden Spieler: am Afterparty-Zielort ankommen
+function partyClientTick(t) {
+  const fi = finaleInfo(t);
+  if (!fi?.active || !S.pos || arrived(S.pid)) return;
+  if (dist(S.pos, fi.target) > FINALE_ARRIVE_M || S.sent.has('arrived')) return;
+  S.sent.add('arrived');
+  S.fb.set(r(gp(`arrivals/${S.pid}`)), now()).catch(() => S.sent.delete('arrived'));
+  toast('🪩 Angekommen am Zielort!');
+  vibrate([200, 100, 200, 100, 400]);
+}
+
+// Spielleiter: Trink-Regeln auslösen, Finale starten, Bots ankommen lassen
+function partyHostTick(t) {
+  if (!isHost() || !partyOn()) return;
+  const g = S.game;
+  // Gefangen → Gefangener trinkt, Fänger verteilt
+  for (const p of runners()) {
+    const was = S.prevCaught[p.id];
+    S.prevCaught[p.id] = !!p.caught;
+    if (was === false && p.caught) {
+      drinkRule('caught', p.id, 'Du wurdest gefangen');
+      if (p.caughtBy && g.players?.[p.caughtBy]) giveRule('catcher', p.caughtBy, `${p.name} gefangen`, 'all');
+    }
+  }
+  // Neu LIVE wegen Zone oder Regelverstoß → trinken
+  const liveNow = new Set(Object.entries(g.livepos || {})
+    .filter(([, lv]) => lv.reason === 'zone' || lv.reason === 'penalty').map(([id, lv]) => `${id}:${lv.reason}`));
+  if (S.prevLive) {
+    for (const k of liveNow) {
+      if (S.prevLive.has(k)) continue;
+      const [id, reason] = k.split(':');
+      drinkRule('zone', id, reason === 'zone' ? 'Zone verlassen' : 'Regelverstoß');
+    }
+  }
+  S.prevLive = liveNow;
+  // Speedhunt vorbei → das Ziel trinkt (erst danach, damit es vorher geheim bleibt)
+  const sh = g.speedhunt;
+  if (sh && t >= sh.until && !sh.drunk) {
+    S.fb.set(r(gp('speedhunt/drunk')), true).catch(() => {});
+    drinkRule('speed', sh.target, 'Du warst das Speedhunt-Ziel');
+  }
+  // Finale
+  const fi = finaleInfo(t);
+  if (fi?.active) {
+    if (!g.finaleAnnounced) {
+      S.fb.set(r(gp('finaleAnnounced')), true).catch(() => {});
+      announce('🪩 FINALE! Der Zielort ist jetzt auf der Karte – alle hin! Gejagte sind dort sicher. Wer zuletzt ankommt, gibt eine Runde aus!');
+    }
+    for (const b of players().filter((p) => p.bot)) {
+      const st = S.bots[b.id];
+      if (st && !arrived(b.id) && dist(st, fi.target) <= FINALE_ARRIVE_M && !S.sent.has(`arr-${b.id}`)) {
+        S.sent.add(`arr-${b.id}`);
+        S.fb.set(r(gp(`arrivals/${b.id}`)), t).catch(() => S.sent.delete(`arr-${b.id}`));
+      }
+    }
+    const all = players();
+    if (all.length && all.every((p) => arrived(p.id)) && !g.result && !S.finishing) {
+      finish(runners().some((p) => !p.caught) ? 'runners' : 'hunters'); // alle da → Spiel vorbei
+    }
+  }
+}
+
+function partyOnChallengeClosed(ch, winners) {
+  if (!partyOn() || ch.type === 'pitstop') return;
+  const name = CHALLENGES[ch.type].name;
+  for (const w of winners) giveRule('chWin', w, `Challenge „${name}“ geschafft`, 'hunters');
+  if (!winners.length && ch.type !== 'truthdare') {
+    for (const p of runners()) if (!p.caught) drinkRule('chFail', p.id, `Challenge „${name}“ nicht geschafft`);
+  }
 }
 
 function spawnChallenge(t, ex, endAt) {
   const g = S.game, free = runners().filter((p) => !p.caught);
   const options = Object.keys(CHALLENGES)
-    .filter((k) => ex.ch[k] && t + CHALLENGES[k].durMin * 60000 <= endAt)
+    .filter((k) => ex.ch[k] && (!CHALLENGES[k].party || partyOn()) && t + CHALLENGES[k].durMin * 60000 <= endAt)
     .filter((k) => {
       if (k === 'rescue') return !!g.prison && free.length > 0 && runners().some((p) => p.caught);
       if (k === 'meet') return free.length >= 2;
       if (k === 'danger') return hunterPositions().length > 0;
+      if (k === 'pitstop') return true;
       return free.length > 0;
     });
   if (!options.length) {
@@ -1055,7 +1348,13 @@ function spawnChallenge(t, ex, endAt) {
     ch.radius = X.DANGER_RADIUS_M;
   }
   if (type === 'photo') ch.task = PHOTO_TASKS[Math.floor(Math.random() * PHOTO_TASKS.length)];
+  if (type === 'truthdare') ch.tasks = Object.fromEntries(free.map((p) => [p.id, PARTY_TASKS[Math.floor(Math.random() * PARTY_TASKS.length)]]));
   S.fb.update(r(gp()), { ch, chNextAt: null }).then(() => {
+    if (type === 'pitstop') {
+      announce('⛽ TANKSTOPP! 3 Minuten Waffenstillstand – alle bleiben stehen und trinken einen.');
+      for (const p of players()) if (!(p.role === 'runner' && p.caught)) giveDrink(p.id, 1, '⛽ Tankstopp').catch(() => {});
+      return;
+    }
     announce(`${c.icon} Neue Challenge: ${c.name}!`, 'runner');
     announce(`🎲 Die Gejagten haben eine neue Challenge: ${c.name}`, 'hunter');
   }).catch(() => {}).finally(() => { S.chSpawning = false; });
@@ -1180,10 +1479,12 @@ function botTick(t) {
       const chTarget = ch && t >= huntAt ? (ch.type === 'rescue' ? S.game.prison : ch.point) : null;
       const wantsCh = chTarget && !ch.done?.[b.id]
         && (S.botChoice[`${ch.id}/${b.id}`] ??= Math.random() < 0.7); // nicht jeder Bot macht jede Challenge
-      if (threat) intent = { type: 'flee', from: threat };
+      const fin = finaleInfo(t);
+      if (fin?.active) intent = { type: 'goto', pos: fin.target, key: 'finale' }; // ab zur Afterparty
+      else if (threat) intent = { type: 'flee', from: threat };
       else if (dist(st, z) > z.radius) intent = { type: 'goto', pos: z, key: `zone-${z.radius}` }; // zurück in die (geschrumpfte) Zone
       else if (wantsCh) intent = { type: 'goto', pos: chTarget, key: `ch-${ch.id}` };
-      st.move(intent, BOT_SPEED.runner * (threat ? 1.4 : 1) * dt, z);
+      if (!pitstopActive(t)) st.move(intent, BOT_SPEED.runner * (threat ? 1.4 : 1) * dt, z); // Tankstopp: stehen bleiben
 
       if (t >= huntAt && t < endAt) {
         const k = dueIndex(t), key = `p${k}`, sentKey = `${b.id}/${key}`;
@@ -1195,7 +1496,7 @@ function botTick(t) {
         }
         runnerExtrasTick(b.id, st, t);
         // Live-Ping wie bei echten Gejagten: Zone verlassen, Treffpunkt oder Strafe wegen Regelverstoß
-        const outside = dist(st, z) > z.radius && graceLeft(t) === 0;
+        const outside = dist(st, z) > z.radius && graceLeft(t) === 0 && !isFinale(t);
         const pen = activePenalty(b.id, t);
         const reason = outside ? 'zone' : (pen ? (pen.kind === 'meet' ? 'meet' : 'penalty') : null);
         if (reason) {
@@ -1218,9 +1519,11 @@ function botTick(t) {
       const kp = knownPos(p.id);
       if (kp && st.chased !== `${p.id}@${kp.t}` && (!target || dist(kp, st) < dist(target.pos, st))) target = { id: p.id, pos: kp };
     }
-    const intent = target ? { type: 'goto', pos: target.pos, key: `${target.id}@${target.pos.t}` } : { type: 'wander' };
-    const arrived = st.move(intent, BOT_SPEED.hunter * dt, z);
-    if (target && arrived) {
+    const fin = finaleInfo(t);
+    const intent = target ? { type: 'goto', pos: target.pos, key: `${target.id}@${target.pos.t}` }
+      : (fin?.active ? { type: 'goto', pos: fin.target, key: 'finale' } : { type: 'wander' });
+    const reached = st.move(intent, BOT_SPEED.hunter * (pitstopActive(t) ? 0 : 1) * dt, z);
+    if (target && reached) {
       const ap = actualPos(target.id);
       if (ap && dist(ap, st) < FINAL_APPROACH_M) moveBy(st, Math.min(BOT_SPEED.hunter * dt, dist(ap, st)), bearing(st, ap));
       else st.chased = intent.key; // Hinweis abgearbeitet, niemand da → weitersuchen
@@ -1231,7 +1534,7 @@ function botTick(t) {
 
     for (const p of runners()) {
       const ap = actualPos(p.id);
-      if (!p.caught && ap && dist(ap, st) < BOT_CATCH_M && shieldLeft(p.id, t) === 0) {
+      if (!p.caught && ap && dist(ap, st) < BOT_CATCH_M && !catchBlock(p.id, t)) {
         S.fb.update(r(gp(`players/${p.id}`)), { caught: true, caughtAt: now(), caughtBy: b.id }).catch(() => {});
         p.caught = true;
         vibrate([300, 100, 300]);
@@ -1245,7 +1548,7 @@ function botTick(t) {
   if (m.role === 'hunter' && S.pos && t >= huntAt) {
     for (const b of bots) {
       if (b.role !== 'runner' || b.caught || !S.bots[b.id]) continue;
-      if (dist(S.pos, S.bots[b.id]) < HUMAN_CATCH_M && shieldLeft(b.id, t) === 0) {
+      if (dist(S.pos, S.bots[b.id]) < HUMAN_CATCH_M && !catchBlock(b.id, t)) {
         S.fb.update(r(gp(`players/${b.id}`)), { caught: true, caughtAt: now(), caughtBy: S.pid }).catch(() => {});
         b.caught = true;
         vibrate([100, 50, 100, 50, 300]);
@@ -1274,6 +1577,7 @@ function onGameChange() {
     if (st === 'lobby') {
       S.sent.clear(); S.warnedFor = null; S.seenPing = {}; S.seenLive = new Set(); S.fittedKey = null;
       S.bots = {}; S.botWrites = {}; S.focus = null; S.botChoice = {};
+      S.prevCaught = {}; S.prevLive = null; S.pickTarget = false;
       S.chProg = {}; S.chDone.clear(); S.chClosing = null; S.pickFake = null; S.pickSpeed = false; S.radarUntil = 0;
       S.isLive = false; S.liveReason = null;
     }
@@ -1283,6 +1587,7 @@ function onGameChange() {
   }
   notifyHunterOfPings();
   showEvents();
+  notifyDrinks();
   notifyJokers();
   render();
 }
@@ -1294,6 +1599,7 @@ function subscribe(code) {
   S.lastStatus = null;
   S.seenEvents = null;
   S.seenJokers = null;
+  S.seenDrinks = null;
   S.unsub = S.fb.onValue(r(gp()), (snap) => {
     const v = snap.val();
     if (!v) { leaveLocal('Dieses Spiel existiert nicht mehr.'); return; }
@@ -1330,6 +1636,7 @@ function readName() {
 // Alles, was Challenges & Joker während eines Spiels anlegen
 const RESET_EXTRAS = {
   ch: null, chNextAt: null, chLog: null, jokers: null, effects: null, hUsed: null, speedhunt: null, instant: null,
+  drinks: null, drinkLog: null, give: null, shared: null, arrivals: null, finaleAnnounced: null,
   bearing: null, bearingResp: null, zoneGraceUntil: null, zoneOrig: null, photos: null, events: null, prison: null,
 };
 
@@ -1398,6 +1705,7 @@ const actions = {
     S.fb.update(r(gp()), {
       [`players/${id}`]: null, [`pings/${id}`]: null, [`live/${id}`]: null, [`livepos/${id}`]: null, [`penalties/${id}`]: null,
       [`jokers/${id}`]: null, [`effects/${id}`]: null, [`photos/${id}`]: null, [`bearingResp/${id}`]: null,
+      [`drinks/${id}`]: null, [`give/${id}`]: null, [`arrivals/${id}`]: null,
     });
   },
 
@@ -1433,12 +1741,13 @@ const actions = {
 
   async start() {
     if (!isHost() || startProblems().length) return;
+    if (partyOn() && !confirm('🍻 Partymodus: Bitte geht statt zu rennen, achtet auf den Verkehr und trinkt zwischendurch Wasser. Los geht’s?')) return;
     const g = S.game, ex = extras();
     // Start-Joker für jeden (echten) Gejagten
     const jokers = {};
     for (const p of runners().filter((x) => !x.bot)) {
       for (let i = 0; i < ex.startJokers; i++) {
-        const type = randomRunnerJoker(ex);
+        const type = randomRunnerJoker(ex, partyOn());
         if (type) (jokers[p.id] ||= {})[randomId(8)] = { type, at: Date.now() };
       }
     }
@@ -1461,8 +1770,8 @@ const actions = {
     if (!code) return;
     const target = runners().find((p) => !p.caught && String(p.catchCode) === code);
     if (!target) { toast('❌ Falscher Code – oder dieser Spieler ist schon gefangen.'); return; }
-    const sl = shieldLeft(target.id, now());
-    if (sl > 0) { toast(`🛡️ ${target.name} hat ein Schutzschild (noch ${fmt(sl)}) – nicht fangbar!`); return; }
+    const block = catchBlock(target.id, now());
+    if (block) { toast(block); return; }
     await S.fb.update(r(gp(`players/${target.id}`)), { caught: true, caughtAt: now(), caughtBy: S.pid });
     vibrate([100, 50, 100, 50, 300]);
     toast(`🎯 ${target.name} gefangen!`);
@@ -1477,6 +1786,64 @@ const actions = {
       if (pts.length) S.map.fitPoints(pts);
     }
     if (S.game?.status === 'running') renderGame();
+  },
+
+  partyToggle() {
+    if (!isHost()) return;
+    S.fb.set(r(gp('settings/party/on')), !partyOn());
+  },
+
+  partyUnit({ unit }) {
+    if (!isHost() || !PARTY_UNITS[unit]) return;
+    S.fb.update(r(gp('settings/party')), { unit, limit: PARTY_UNITS[unit].limit });
+  },
+
+  partyNum({ key, delta }) {
+    if (!isHost()) return;
+    const pa = party();
+    if (key === 'limit') S.fb.set(r(gp('settings/party/limit')), Math.min(100, Math.max(1, pa.limit + Number(delta))));
+    if (key === 'finaleMin') S.fb.set(r(gp('settings/party/finaleMin')), Math.min(60, Math.max(5, pa.finaleMin + Number(delta) * 5)));
+  },
+
+  partyRule({ key }) {
+    if (!isHost() || !PARTY_RULES[key]) return;
+    S.fb.set(r(gp(`settings/party/rules/${key}`)), !party().rules[key]);
+  },
+
+  adultToggle() {
+    S.fb.set(r(gp(`players/${S.pid}/adult`)), !me()?.adult);
+  },
+
+  nonAlcToggle() {
+    S.fb.set(r(gp(`players/${S.pid}/nonAlc`)), !me()?.nonAlc);
+  },
+
+  pickTarget() {
+    if (!isHost()) return;
+    S.pickTarget = !S.pickTarget;
+    if (S.pickTarget) toast('👆 Tippe auf der Karte auf euren Club / eure Bar.');
+    renderLobby();
+  },
+
+  async giveTo({ id, to }) {
+    const gv = S.game.give?.[S.pid]?.[id];
+    if (!gv || !S.game.players?.[to]) return;
+    await S.fb.set(r(gp(`give/${S.pid}/${id}`)), null);
+    await giveDrink(to, gv.n, `${gv.reason} – von ${nameOf(S.pid)}`, S.pid);
+  },
+
+  tdDone() {
+    const ch = activeCh();
+    if (ch?.type !== 'truthdare') return;
+    if (!confirm('Aufgabe wirklich erledigt? (Ehrensache!)')) return;
+    completeFor(S.pid, `${ch.id}/${S.pid}`, ch, 1, `🎲 ${nameOf(S.pid)} hat die Pflicht-Aufgabe erledigt und bekommt einen Joker!`);
+  },
+
+  async tdSkip() {
+    const ch = activeCh();
+    if (ch?.type !== 'truthdare') return;
+    const res = await chTx(ch.id, (cur) => (cur.skipped?.[S.pid] || cur.done?.[S.pid] ? undefined : { ...cur, skipped: { ...(cur.skipped || {}), [S.pid]: now() } }));
+    if (res.committed) giveDrink(S.pid, party().unit === 'shot' ? 1 : 2, 'Pflicht-Aufgabe verweigert').catch(() => {});
   },
 
   toggleExtra({ group, key }) {
@@ -1510,6 +1877,8 @@ const actions = {
     if (j.type === 'warn') upd[`effects/${S.pid}/warnUntil`] = t + X.WARN_MS;
     if (j.type === 'shield') upd[`effects/${S.pid}/shieldUntil`] = t + X.SHIELD_MS;
     await S.fb.update(r(gp()), upd);
+    if (j.type === 'water') await S.fb.set(r(gp(`effects/${S.pid}/water`)), true);
+    else drinkRule('joker', S.pid, `Joker-Preis: ${c.name}`);
     if (j.type === 'radar') { S.radarUntil = Date.now() + X.RADAR_MS; if (S.game.zone) S.map?.fitZone(S.game.zone); }
     if (j.type === 'shield') announce(`🛡️ ${nameOf(S.pid)} hat ein Schutzschild – 2 Minuten nicht fangbar!`, 'hunter');
     toast(`${c.icon} ${c.name} eingesetzt!`);
@@ -1534,6 +1903,7 @@ const actions = {
     if (key === 'bearing' && !S.pos) { toast('Kein GPS-Signal – Peilung braucht deinen Standort.'); return; }
     if (!confirm(`${c.icon} ${c.name} einsetzen?\n\n${c.desc}`)) return;
     if (!(await consumeHunterJoker(key))) return;
+    drinkRule('joker', S.pid, `Joker-Preis: ${c.name}`);
     if (key === 'instant') {
       await S.fb.set(r(gp('instant')), { id: randomId(6), at: t, by: S.pid });
       announce('📍 Sofort-Ping! Die Jäger sehen gleich eure Position.', 'runner');
@@ -1556,6 +1926,7 @@ const actions = {
     const t = now();
     if (activeSpeed(t)) { toast('Es läuft schon ein Speedhunt.'); return; }
     if (!(await consumeHunterJoker('speedhunt'))) return;
+    drinkRule('joker', S.pid, 'Joker-Preis: Speedhunt');
     await S.fb.set(r(gp('speedhunt')), { id: randomId(6), target: id, by: S.pid, startedAt: t, until: t + X.SPEED_MS });
     announce('⚡ Speedhunt! Einer von euch wird jetzt 3 Minuten lang alle 30 Sekunden geortet.', 'runner');
     announce(`⚡ Speedhunt auf ${nameOf(id)} gestartet`, 'hunter');
@@ -1569,7 +1940,7 @@ const actions = {
     if (!isHost()) return;
     const ch = activeCh();
     await S.fb.set(r(gp(`photos/${id}`)), null);
-    if (ch?.type === 'photo') {
+    if (ch?.type === 'photo' || ch?.type === 'cheers') {
       const res = await chTx(ch.id, (cur) => (cur.done?.[id] ? undefined : { ...cur, done: { ...(cur.done || {}), [id]: now() } }));
       if (!res.committed) return;
     }
@@ -1633,6 +2004,7 @@ const actions = {
     const upd = {
       [`players/${pid}`]: null, [`pings/${pid}`]: null, [`live/${pid}`]: null, [`livepos/${pid}`]: null, [`penalties/${pid}`]: null,
       [`jokers/${pid}`]: null, [`effects/${pid}`]: null, [`photos/${pid}`]: null, [`bearingResp/${pid}`]: null,
+      [`drinks/${pid}`]: null, [`give/${pid}`]: null, [`arrivals/${pid}`]: null,
     };
     if (g.hostId === pid) upd.hostId = others[0][0];
     await S.fb.update(S.fb.ref(S.db, base), upd);
@@ -1717,9 +2089,16 @@ function bindEvents() {
     try {
       const img = await compressImage(file);
       const ch = activeCh();
-      if (!ch || ch.type !== 'photo') { toast('Die Foto-Challenge ist schon vorbei.'); return; }
-      await S.fb.set(r(gp(`photos/${S.pid}`)), { img, chId: ch.id, at: now() });
-      toast('📤 Foto gesendet – der Spielleiter prüft es.');
+      if (!ch || !PHOTO_TYPES.includes(ch.type)) { toast('Die Foto-Challenge ist schon vorbei.'); return; }
+      if (ch.type === 'barphoto') {
+        await S.fb.push(r(gp('shared')), { pid: S.pid, img, at: now() });
+        completeFor(S.pid, `${ch.id}/${S.pid}`, ch, 1, `🍹 ${nameOf(S.pid)} hat ein Bar-Foto geschickt und bekommt einen Joker!`);
+        announce(`📸 Neues Bar-Foto von ${nameOf(S.pid)} – schaut es euch an!`, 'hunter');
+        toast('🍹 Foto an die Jäger geschickt – dein Joker kommt!');
+      } else {
+        await S.fb.set(r(gp(`photos/${S.pid}`)), { img, chId: ch.id, at: now() });
+        toast('📤 Foto gesendet – der Spielleiter prüft es.');
+      }
       renderGame();
     } catch (err) {
       toast(err.message);

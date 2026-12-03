@@ -27,6 +27,23 @@ export const CHALLENGES = {
     icon: '🤝', name: 'Treffpunkt', durMin: 10, def: false,
     desc: 'Zwei Gejagte treffen sich gleichzeitig am Treffpunkt. Beide bekommen einen Joker, sind danach aber 1 Minute LIVE sichtbar.',
   },
+  // --- nur im Partymodus ---
+  barphoto: {
+    icon: '🍹', name: 'Bar-Foto', durMin: 15, def: true, party: true,
+    desc: 'Geh in eine Bar oder Kneipe, trink dort etwas und mach ein Foto von deinem Getränk. Das Foto geht an alle Jäger – dafür bekommst du sofort einen Joker.',
+  },
+  cheers: {
+    icon: '🥂', name: 'Prost mit Fremden', durMin: 10, def: false, party: true,
+    desc: 'Mach ein Foto, wie du mit einer fremden Person anstößt (sie muss einverstanden sein). Der Spielleiter bestätigt. Belohnung: 1 Joker.',
+  },
+  pitstop: {
+    icon: '⛽', name: 'Tankstopp', durMin: 3, def: true, party: true,
+    desc: 'Waffenstillstand: 3 Minuten lang wird niemand gefangen. Alle bleiben stehen und trinken einen.',
+  },
+  truthdare: {
+    icon: '🎲', name: 'Pflicht-Aufgabe', durMin: 5, def: false, party: true,
+    desc: 'Jeder Gejagte bekommt eine lustige Aufgabe. Erledigt = 1 Joker, verweigert = trinken.',
+  },
 };
 
 // ---------- Joker für Gejagte (werden mit Challenges verdient, zufällig) ----------
@@ -37,6 +54,7 @@ export const RUNNER_JOKERS = {
   radar: { icon: '📡', name: 'Radar', def: true, desc: 'Du siehst 20 Sekunden lang, wo alle Jäger sind.' },
   warn: { icon: '🚨', name: 'Frühwarnung', def: false, desc: '10 Minuten lang vibriert dein Handy, wenn ein Jäger näher als 150 m ist.' },
   shield: { icon: '🛡️', name: 'Schutzschild', def: true, desc: '2 Minuten lang kannst du nicht gefangen werden.' },
+  water: { icon: '💧', name: 'Wasser-Joker', def: true, party: true, desc: 'Dein nächster Trink-Befehl wird durch Wasser ersetzt.' },
 };
 
 // ---------- Joker für Jäger (feste Anzahl fürs ganze Team) ----------
@@ -101,8 +119,8 @@ export function mergeExtras(saved) {
   };
 }
 
-export function randomRunnerJoker(ex) {
-  const keys = Object.keys(RUNNER_JOKERS).filter((k) => ex.rj[k]);
+export function randomRunnerJoker(ex, partyOn = false) {
+  const keys = Object.keys(RUNNER_JOKERS).filter((k) => ex.rj[k] && (!RUNNER_JOKERS[k].party || partyOn));
   return keys.length ? keys[Math.floor(Math.random() * keys.length)] : null;
 }
 
@@ -129,4 +147,44 @@ export function compressImage(file, maxSide = 520, quality = 0.55) {
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Foto konnte nicht gelesen werden')); };
     img.src = url;
   });
+}
+
+// ---------- Partymodus ----------
+export const PARTY_UNITS = {
+  sip: { one: 'Schluck', many: 'Schlücke', limit: 20 },
+  shot: { one: 'Shot', many: 'Shots', limit: 4 },
+};
+export const drinkLabel = (n, unit = 'sip') => `${n} ${n === 1 ? PARTY_UNITS[unit].one : PARTY_UNITS[unit].many}`;
+
+// amt: Menge je Einheit (0 = gilt in dieser Einheit nicht); give: wird vom Spieler verteilt
+export const PARTY_RULES = {
+  caught: { icon: '🫵', name: 'Gefangen werden', who: 'Der Gefangene trinkt', amt: { sip: 3, shot: 1 }, def: true },
+  catcher: { icon: '🎯', name: 'Jemanden fangen', who: 'Der Jäger verteilt an jemanden', amt: { sip: 2, shot: 1 }, def: true, give: true },
+  zone: { icon: '🚧', name: 'Zone verlassen / Regelverstoß', who: 'Der Schuldige trinkt', amt: { sip: 2, shot: 1 }, def: true },
+  chWin: { icon: '🏆', name: 'Challenge geschafft', who: 'Der Gewinner verteilt an einen Jäger', amt: { sip: 2, shot: 1 }, def: true, give: true },
+  chFail: { icon: '😬', name: 'Challenge nicht geschafft', who: 'Alle Gejagten trinken', amt: { sip: 1, shot: 0 }, def: false },
+  joker: { icon: '🃏', name: 'Joker einsetzen', who: 'Wer einen Joker einsetzt, trinkt', amt: { sip: 1, shot: 0 }, def: true },
+  speed: { icon: '⚡', name: 'Speedhunt-Ziel gewesen', who: 'Das Ziel trinkt (nach dem Speedhunt)', amt: { sip: 1, shot: 0 }, def: false },
+};
+
+export const PARTY_TASKS = [
+  'Mach 15 Kniebeugen.',
+  'Sing laut den Refrain deines Lieblingslieds.',
+  'Tanz 30 Sekunden lang – egal, wo du gerade bist.',
+  'Halte 45 Sekunden eine Planke.',
+  'Mach 10 Hampelmänner.',
+  'Sag dreimal schnell hintereinander „Fischers Fritz fischt frische Fische“.',
+  'Bestell dein nächstes Getränk mit einem ausgedachten Akzent.',
+  'Schick einem Jäger ein Kompliment per Nachricht.',
+  'Mach ein Selfie mit deinem dümmsten Gesicht und schick es der Gruppe.',
+  'Imitiere 20 Sekunden lang ein Tier deiner Wahl.',
+];
+
+export const FINALE_ARRIVE_M = 40;
+
+export function mergeParty(saved) {
+  const rules = Object.fromEntries(Object.entries(PARTY_RULES).map(([k, v]) => [k, v.def]));
+  const d = { on: false, unit: 'sip', limit: PARTY_UNITS.sip.limit, finaleMin: 15, target: null, rules };
+  if (!saved) return d;
+  return { ...d, ...saved, rules: { ...rules, ...(saved.rules || {}) } };
 }

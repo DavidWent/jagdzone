@@ -1,5 +1,5 @@
 // Einfacher Service Worker: immer zuerst das Netz, bei Offline den Cache.
-const CACHE = 'jagdzone-v4';
+const CACHE = 'jagdzone-v5';
 const ASSETS = ['./', './index.html', './style.css', './js/app.js', './js/map.js', './js/roads.js', './js/extras.js', './js/config.js', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (e) => {

@@ -66,6 +66,19 @@ Die Jäger haben eine feste Anzahl für das ganze Team. Sie können damit keine 
 | 🧭 Peilung | 30 Sekunden lang eine Linie in Richtung des nächsten Gejagten, ohne Entfernung |
 | 🔻 Zone schrumpfen | Die Zone wird 25 % kleiner. Gejagte haben 3 Minuten, um hineinzukommen, sonst sind sie LIVE sichtbar. |
 
+## 🍻 Partymodus (optional, nur ab 18)
+Der Spielleiter schaltet ihn in der Lobby ein. Jeder Spieler bestätigt, dass er 18+ ist, und kann „alkoholfrei“ wählen. **Im Partymodus wird gegangen, nicht gerannt.**
+
+- **Einheit:** Schlücke oder Shots. Dazu gibt es ein **Limit pro Stunde**, darüber verteilt die App Wasser statt Alkohol.
+- **Trink-Regeln** (einzeln an/aus): gefangen werden, jemanden fangen (verteilen), Zone verlassen/Regelverstoß, Challenge geschafft (an einen Jäger verteilen), Challenge nicht geschafft, Joker einsetzen, Speedhunt-Ziel gewesen.
+- **Party-Challenges:**
+  - 🍹 **Bar-Foto:** In einer Bar ein Getränk trinken und fotografieren. Das Foto geht an alle Jäger, dafür gibt es sofort einen Joker.
+  - 🥂 **Prost mit Fremden:** Foto beim Anstoßen. Der Spielleiter bestätigt.
+  - ⛽ **Tankstopp:** 3 Minuten Waffenstillstand, alle trinken einen.
+  - 🎲 **Pflicht-Aufgabe:** Erledigt bringt einen Joker, verweigert heißt trinken.
+- **💧 Wasser-Joker:** Ersetzt den nächsten Trink-Befehl durch Wasser.
+- **🪩 Afterparty-Finale:** Der Spielleiter setzt einen Zielort, z. B. euren Club. In den letzten Minuten erscheint er für alle. Gejagte sind dort sicher, und die Zone gilt nicht mehr. Sind alle da, endet das Spiel. **Wer als Letzter ankommt, gibt eine Runde aus.**
+
 ## Fair-Play
 - Die App muss bei Gejagten **geöffnet** bleiben, sonst kann kein Ping gesendet werden. Verpasst jemand einen Ping, sehen die Jäger die Warnung „Ping überfällig“.
 - Keine Verstecke in Privatwohnungen oder auf gesperrten Grundstücken.
