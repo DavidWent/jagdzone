@@ -1,6 +1,9 @@
 import { firebaseConfig, googleMapsApiKey } from './config.js';
 import { createMap } from './map.js';
 import { loadRoadGraph, RoadMover, FreeMover, moveBy, bearing } from './roads.js';
+import {
+  CHALLENGES, RUNNER_JOKERS, HUNTER_JOKERS, PHOTO_TASKS, X, mergeExtras, randomRunnerJoker, directionName, compressImage,
+} from './extras.js';
 
 const FB_VERSION = '10.12.2';
 const MIN_PLAYERS = 4;
@@ -44,12 +47,21 @@ function setHTML(el, html) {
   if (el && el.__html !== html) { el.innerHTML = html; el.__html = html; }
 }
 let toastTimer;
+const toastQueue = [];
 function toast(msg) {
   const t = $('#toast');
+  if (!t.hidden) {
+    if (t.textContent !== msg && !toastQueue.includes(msg) && toastQueue.length < 5) toastQueue.push(msg);
+    return;
+  }
   t.textContent = msg;
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, 3500);
+  toastTimer = setTimeout(() => {
+    t.hidden = true;
+    const next = toastQueue.shift();
+    if (next) setTimeout(() => toast(next), 150);
+  }, 3000);
 }
 function randomId(n = 12) {
   const a = new Uint8Array(n);
@@ -70,7 +82,10 @@ const S = {
   sent: new Set(), warnedFor: null, lastLiveWrite: 0,
   isLive: false, liveReason: null, lastRunnerLive: 0,
   seenPing: {}, seenLive: new Set(), finishing: false,
-  bots: {}, lastBotTick: 0, botWrites: {}, focus: null,
+  bots: {}, lastBotTick: 0, botWrites: {}, focus: null, botChoice: {},
+  chProg: {}, chDone: new Set(), chClosing: null, chSpawning: false,
+  posHist: [], radarUntil: 0, pickFake: null, pickSpeed: false, lastWarn: 0,
+  seenEvents: null, seenJokers: null,
   wake: null, wantWake: false,
 };
 store.set('jz.pid', S.pid);
@@ -126,17 +141,101 @@ function activePenalty(pid, t) {
 // coarse = Restzeit nur in Minuten (für Listen mit Knöpfen, damit sie nicht jede Sekunde neu gebaut werden)
 function liveLabel(lv, pen, t, coarse = false) {
   if (lv?.reason === 'zone') return 'Zone verlassen';
+  const what = pen?.kind === 'meet' || lv?.reason === 'meet' ? 'Treffpunkt' : `Regelverstoß${pen?.reason ? `: ${esc(pen.reason)}` : ''}`;
   if (pen) {
     const left = coarse ? `${Math.ceil((pen.until - t) / 60000)} min` : fmt(pen.until - t);
-    return `Regelverstoß${pen.reason ? `: ${esc(pen.reason)}` : ''} · noch ${left}`;
+    return `${what} · noch ${left}`;
   }
-  return 'Regelverstoß';
+  return what;
 }
+// Pings mit Standort (ohne "Funkstille"-Einträge), neueste zuerst
 function pingsOf(pid) {
   return Object.entries(S.game?.pings?.[pid] || {})
     .map(([key, p]) => ({ key, ...p }))
-    .filter((p) => typeof p.t === 'number')
+    .filter((p) => typeof p.t === 'number' && typeof p.lat === 'number')
     .sort((a, b) => b.t - a.t);
+}
+function lastPingAny(pid) {
+  return Object.values(S.game?.pings?.[pid] || {}).filter((p) => typeof p.t === 'number').sort((a, b) => b.t - a.t)[0];
+}
+
+// ---------- Challenges & Joker: Helfer ----------
+const extras = () => mergeExtras(S.game?.settings?.extras);
+const effectsOf = (pid) => S.game?.effects?.[pid] || {};
+const shieldLeft = (pid, t) => Math.max(0, (effectsOf(pid).shieldUntil || 0) - t);
+const hunterJokerLeft = (type) => Math.max(0, (extras().hj[type] || 0) - (S.game?.hUsed?.[type] || 0));
+const activeSpeed = (t) => (S.game?.speedhunt && t < S.game.speedhunt.until ? S.game.speedhunt : null);
+const activeBearing = (t) => (S.game?.bearing && t < S.game.bearing.until ? S.game.bearing : null);
+const activeCh = () => (S.game?.ch && CHALLENGES[S.game.ch.type] ? S.game.ch : null);
+const graceLeft = (t) => Math.max(0, (S.game?.zoneGraceUntil || 0) - t);
+// Wo war ich zum Zeitpunkt t? (für den Joker "Verzögerung")
+function posAt(t) {
+  let best = S.posHist[0] || S.pos;
+  for (const h of S.posHist) if (h.t <= t) best = h;
+  return best;
+}
+// Nachricht an alle / nur Gejagte ('runner') / nur Jäger ('hunter')
+function announce(msg, to = 'all') {
+  S.fb.push(r(gp('events')), { msg, to, at: now() }).catch(() => {});
+}
+function showEvents() {
+  const evs = S.game?.events || {};
+  if (!S.seenEvents) { S.seenEvents = new Set(Object.keys(evs)); return; }
+  const role = me()?.role;
+  for (const [k, e] of Object.entries(evs)) {
+    if (S.seenEvents.has(k)) continue;
+    S.seenEvents.add(k);
+    if (e.to === 'all' || e.to === role) { toast(e.msg); vibrate(200); }
+  }
+}
+function notifyJokers() {
+  const mine = S.game?.jokers?.[S.pid] || {};
+  const keys = Object.keys(mine);
+  if (S.seenJokers) {
+    for (const k of keys) {
+      const c = RUNNER_JOKERS[mine[k].type];
+      if (!S.seenJokers.has(k) && c) { toast(`🃏 Neuer Joker: ${c.icon} ${c.name}`); vibrate([100, 50, 100]); }
+    }
+  }
+  S.seenJokers = new Set(keys);
+}
+function awardJokers(pid, n) {
+  const ex = extras(), upd = {};
+  for (let i = 0; i < n; i++) {
+    const type = randomRunnerJoker(ex);
+    if (type) upd[`jokers/${pid}/${randomId(8)}`] = { type, at: now() };
+  }
+  if (Object.keys(upd).length) S.fb.update(r(gp()), upd).catch(() => {});
+}
+// Änderung an der laufenden Challenge – nur wenn es noch dieselbe ist
+function chTx(chId, mutate) {
+  return S.fb.runTransaction(r(gp('ch')), (cur) => (cur && cur.id === chId ? mutate(cur) : undefined));
+}
+function bearingInfo() {
+  const g = S.game, br = g?.bearing;
+  if (!br) return null;
+  let best = null;
+  for (const [id, p] of Object.entries(g.bearingResp || {})) {
+    if (p.id !== br.id || g.players?.[id]?.caught) continue;
+    const d = dist(br.from, p);
+    if (!best || d < best.d) best = { d, p };
+  }
+  if (!best) return null;
+  const dir = bearing(br.from, best.p);
+  return { dir, name: directionName(dir) };
+}
+const hunterPositions = () => hunters().map((h) => S.game.live?.[h.id]).filter(Boolean);
+function randomZonePoint(minF, maxF) {
+  const z = S.game.zone;
+  for (let i = 0; i < 25; i++) {
+    const p = { lat: z.lat, lng: z.lng };
+    moveBy(p, z.radius * (minF + Math.random() * (maxF - minF)), Math.random() * 2 * Math.PI);
+    const graph = S.roads.graph;
+    if (!graph) return p;
+    const n = graph.nearest(p); // auf eine Straße legen
+    if (dist(n, z) <= z.radius * 0.9) return { lat: n.lat, lng: n.lng };
+  }
+  return { lat: z.lat, lng: z.lng };
 }
 
 // ---------- Bildschirme ----------
@@ -181,7 +280,8 @@ function renderLobby() {
 
   $('#l-hostctl').hidden = !host;
   const hasBots = ps.some((p) => p.bot);
-  if (host && hasBots && g.zone) ensureRoads();
+  const exl = extras();
+  if (host && g.zone && (hasBots || exl.ch.checkpoint || exl.ch.meet)) ensureRoads(); // Straßen für Bots & Challenge-Punkte
   $('#l-botstatus').textContent = host && hasBots ? (g.zone ? roadsStatusText() : '🗺️ Leg die Zone fest – dann wird das Straßennetz für die Bots geladen.') : '';
   $('#l-zonectl').hidden = !host;
   const sel = $('#l-hunters');
@@ -206,6 +306,8 @@ function renderLobby() {
     el.disabled = !host;
   }
 
+  renderExtrasLobby(host);
+
   if (host) {
     const probs = startProblems();
     setHTML($('#l-start'), `${probs.length ? `<ul class="todo">${probs.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}
@@ -219,6 +321,37 @@ function renderLobby() {
     if (S.map && S.fittedKey !== key) { S.fittedKey = key; S.map.fitZone(g.zone); }
   }
   updateMap();
+}
+
+// Auswahl der Challenges & Joker (Spielleiter) bzw. Übersicht (alle anderen)
+function renderExtrasLobby(host) {
+  const ex = extras();
+  const body = (item, extra = '') => `<span class="xicon">${item.icon}</span><span class="xtext"><b>${esc(item.name)}${extra}</b><small>${esc(item.desc)}</small></span>`;
+  const row = (group, key, item, on) => (host
+    ? `<button class="xrow${on ? ' on' : ''}" data-act="toggleExtra" data-group="${group}" data-key="${key}">${body(item)}<span class="xcheck">${on ? '✓' : ''}</span></button>`
+    : (on ? `<div class="xrow on">${body(item)}</div>` : ''));
+  const hjRow = (key, item) => {
+    const n = ex.hj[key] || 0;
+    if (!host) return n ? `<div class="xrow on">${body(item, ` ×${n}`)}</div>` : '';
+    return `<div class="xrow${n ? ' on' : ''}">${body(item)}<span class="stepper">
+      <button class="btn small" data-act="hjCount" data-key="${key}" data-delta="-1" aria-label="weniger">−</button><b>${n}</b>
+      <button class="btn small" data-act="hjCount" data-key="${key}" data-delta="1" aria-label="mehr">+</button></span></div>`;
+  };
+  const none = '<p class="muted small">– keine –</p>';
+  const chs = Object.entries(CHALLENGES).map(([k, v]) => row('ch', k, v, ex.ch[k])).join('') || none;
+  const rjs = Object.entries(RUNNER_JOKERS).map(([k, v]) => row('rj', k, v, ex.rj[k])).join('') || none;
+  const hjs = Object.entries(HUNTER_JOKERS).map(([k, v]) => hjRow(k, v)).join('') || none;
+  const anyCh = Object.values(ex.ch).some(Boolean), anyRj = Object.values(ex.rj).some(Boolean);
+  const warn = host && anyCh && !anyRj ? '<p class="warn small">Ohne Gejagten-Joker gibt es für Challenges keine Belohnung (außer „Gefangenen befreien“).</p>' : '';
+  setHTML($('#l-extras'), `
+    <h4>🎯 Challenges für Gejagte${host ? ' <span class="muted small">– antippen zum An/Aus</span>' : ''}</h4>${chs}
+    <h4>🃏 Joker für Gejagte <span class="muted small">– Belohnung, zufällig</span></h4>${rjs}${warn}
+    <h4>🔍 Joker für Jäger <span class="muted small">– Anzahl fürs ganze Team</span></h4>${hjs}`);
+  for (const k of ['everyMin', 'startJokers']) {
+    const el = $(`#x-${k}`);
+    if (document.activeElement !== el) el.value = String(ex[k]);
+    el.disabled = !host;
+  }
 }
 
 function startProblems() {
@@ -248,6 +381,9 @@ function renderGame() {
   pingBar.classList.toggle('soon', !!np && np - t <= 30000 && !(hunter && head));
 
   setHTML($('#g-info'), hunter ? hunterInfo(t, head) : runnerInfo(t, head));
+  setHTML($('#g-status'), statusHTML(t, hunter, head));
+  renderChallengeCard(t, head);
+  setHTML($('#g-jokers'), head ? '' : (hunter ? hunterJokersHTML(t) : runnerJokersHTML()));
   setHTML($('#g-actions'), hunter
     ? (head ? '' : '<button class="btn primary big" data-act="catch">🎯 Gefangen! Code eingeben</button>')
     : (m.caught ? '' : '<button class="btn ghost" data-act="selfCaught">Ich wurde gefangen</button>'));
@@ -267,7 +403,7 @@ function runnerInfo(t, head) {
   if (head) parts.push('<div class="info">🏃 <b>Vorsprung!</b> Lauf los und versteck dich – die Jäger starten, wenn der Timer abläuft.</div>');
   const pen = activePenalty(S.pid, t);
   if (pen && !head) {
-    parts.push(`<div class="alert live-alert">🔴 <b>Strafe: Die Jäger sehen dich LIVE!</b><br>${liveLabel(null, pen, t)}</div>`);
+    parts.push(`<div class="alert live-alert">🔴 <b>${pen.kind === 'meet' ? 'Treffpunkt' : 'Strafe'}: Die Jäger sehen dich LIVE!</b><br>${liveLabel(null, pen, t)}</div>`);
   }
   if (!S.pos) {
     parts.push(`<div class="alert">📡 Kein GPS-Signal. Bitte erlaube den Standortzugriff – ohne Standort kann das Spiel nicht funktionieren.${S.geoErr ? `<br><span class="small">${esc(S.geoErr)}</span>` : ''}</div>`);
@@ -275,7 +411,9 @@ function runnerInfo(t, head) {
     const d = dist(S.pos, g.zone);
     parts.push(d <= g.zone.radius
       ? `<div class="ok">✅ In der Zone · noch ca. ${fmtDist(Math.floor((g.zone.radius - d) / 10) * 10)} bis zum Rand</div>`
-      : `<div class="alert live-alert">🔴 <b>Du bist außerhalb der Zone!</b> ${head ? 'Ab Jagdstart sehen dich die Jäger LIVE' : 'Die Jäger sehen dich LIVE'}, bis du zurück in der Zone bist. (${fmtDist(Math.ceil((d - g.zone.radius) / 10) * 10)} zu weit)</div>`);
+      : (graceLeft(t) > 0
+        ? `<div class="alert">🔻 <b>Die Zone ist geschrumpft!</b> Du bist ${fmtDist(Math.ceil((d - g.zone.radius) / 10) * 10)} zu weit draußen. Komm in ${fmt(graceLeft(t))} zurück, sonst sehen dich die Jäger LIVE.</div>`
+        : `<div class="alert live-alert">🔴 <b>Du bist außerhalb der Zone!</b> ${head ? 'Ab Jagdstart sehen dich die Jäger LIVE' : 'Die Jäger sehen dich LIVE'}, bis du zurück in der Zone bist. (${fmtDist(Math.ceil((d - g.zone.radius) / 10) * 10)} zu weit)</div>`));
   }
   parts.push(`<div class="card row between">
       <div><div class="muted small">Dein Fang-Code</div><div class="big-code">${esc(m.catchCode)}</div></div>
@@ -301,12 +439,14 @@ function hunterInfo(t, head) {
         status = `<span class="live">🔴 LIVE</span> · ${liveLabel(lv, pen, t, true)}`;
         if (t - lv.t > LIVE_STALE_MS) status += ` · <span class="warn">Signal weg seit ${ago(lv.t, t).replace('vor ', '')}</span>`;
       } else {
-        const last = pingsOf(p.id)[0];
+        const last = pingsOf(p.id)[0], any = lastPingAny(p.id);
         status = last ? `📍 ${ago(last.t, t)}` : '<span class="muted">noch kein Ping</span>';
+        if (any && any.kind === 'silent' && (!last || any.t > last.t)) status = `🤫 Funkstille ${ago(any.t, t)}${last ? ` · 📍 ${ago(last.t, t)}` : ''}`;
         if (pen) status += ' · <span class="warn">Strafe aktiv, wartet auf GPS</span>';
       }
       const own = S.game.pings?.[p.id] || {};
       if (k >= 0 && !own[`p${k}`] && t - (huntAt + k * iv) > 60000) status += ' · <span class="warn">⚠️ Ping überfällig</span>';
+      if (shieldLeft(p.id, t) > 0) status += ' · 🛡️ <b>Schild</b>';
       btn = penaltyButton(p);
       if (p.bot) status += ` · <span class="muted">Test-Code ${esc(p.catchCode)}</span>`;
     }
@@ -324,9 +464,125 @@ function penaltyButton(p) {
   return `<button class="btn small ghost danger" data-act="penalty" data-id="${esc(p.id)}">⚠️ Verstoß</button>`;
 }
 
+// Laufende Effekte (nur Text, wird jede Sekunde aktualisiert – keine Knöpfe hier drin)
+function statusHTML(t, hunter, head) {
+  if (head) return '';
+  const g = S.game, m = me(), out = [];
+  const sh = activeSpeed(t), br = activeBearing(t), grace = graceLeft(t);
+  if (grace > 0) out.push(`🔻 Zone geschrumpft – Gejagte müssen in ${fmt(grace)} drin sein.`);
+  if (hunter) {
+    if (sh) out.push(`⚡ Speedhunt auf <b>${esc(nameOf(sh.target))}</b>: noch ${fmt(sh.until - t)}`);
+    if (br) {
+      const bi = bearingInfo();
+      out.push(bi ? `🧭 Peilung: nächster Gejagter Richtung <b>${bi.name}</b> (noch ${fmt(br.until - t)})` : `🧭 Peilung läuft … (noch ${fmt(br.until - t)})`);
+    }
+  } else if (!m.caught) {
+    if (sh) out.push(`⚡ Speedhunt läuft – einer von euch wird alle 30 s geortet (noch ${fmt(sh.until - t)})`);
+    const eff = effectsOf(S.pid);
+    if (eff.silence) out.push('🤫 Funkstille: Dein nächster Ping wird nicht gesendet.');
+    if (eff.fake) out.push('🎭 Dein nächster Ping zeigt den falschen Ort.');
+    if (eff.delay) out.push('⏪ Dein nächster Ping zeigt, wo du vor 3 Minuten warst.');
+    if ((eff.shieldUntil || 0) > t) out.push(`🛡️ Schutzschild: noch ${fmt(eff.shieldUntil - t)}`);
+    if ((eff.warnUntil || 0) > t) out.push(`🚨 Frühwarnung aktiv: noch ${fmt(eff.warnUntil - t)}`);
+    if (S.radarUntil > Date.now()) out.push(`📡 Radar: Jäger sichtbar – noch ${Math.ceil((S.radarUntil - Date.now()) / 1000)} s`);
+  }
+  return out.map((x) => `<div class="info small">${x}</div>`).join('');
+}
+
+// Karte der aktuellen Challenge (Timer & Fortschritt werden extra aktualisiert)
+function renderChallengeCard(t, head) {
+  const el = $('#g-challenge'), ch = activeCh(), m = me();
+  if (!ch || head) { setHTML(el, ''); return; }
+  const c = CHALLENGES[ch.type], hunter = m.role === 'hunter';
+  let body, extra = '';
+  if (hunter) {
+    body = {
+      checkpoint: 'Die Gejagten laufen zu einem Checkpoint. Der gelbe Kreis zeigt ungefähr, wo er liegt.',
+      rescue: 'Ein Gejagter will das Gefängnis 🔒 erreichen und einen Gefangenen befreien. Bewacht es!',
+    }[ch.type] || 'Die Gejagten haben gerade eine Challenge.';
+  } else if (m.caught) {
+    body = 'Deine Mitspieler haben gerade eine Challenge.';
+  } else {
+    body = ch.type === 'photo' ? `Fotografiere <b>${esc(ch.task)}</b>. Der Spielleiter bestätigt dein Foto.` : esc(c.desc);
+    if (ch.done?.[S.pid]) body += '<br>✅ <b>Geschafft!</b>';
+    if (ch.type === 'photo' && !ch.done?.[S.pid]) {
+      extra = S.game.photos?.[S.pid]
+        ? '<p class="muted small">📤 Foto gesendet – wartet auf den Spielleiter …</p>'
+        : '<button class="btn small" data-act="photo">📸 Foto aufnehmen</button>';
+    }
+  }
+  setHTML(el, `<div class="card chcard"><div class="row between"><b>${c.icon} Challenge: ${esc(c.name)}</b><span class="chtimer"></span></div>
+    <p class="small" style="margin:6px 0 0">${body}</p><div class="small chprog"></div>${extra}</div>`);
+  el.querySelector('.chtimer').textContent = `⏳ ${fmt(ch.endsAt - t)}`;
+  el.querySelector('.chprog').textContent = hunter || m.caught ? '' : progressText(ch);
+}
+
+function progressText(ch) {
+  if (ch.done?.[S.pid]) return '';
+  const prog = S.chProg[`${ch.id}/${S.pid}`];
+  const target = ch.type === 'rescue' ? S.game.prison : ch.point;
+  switch (ch.type) {
+    case 'distance': return `👟 ${Math.round(prog?.m || 0)} / ${X.DISTANCE_M} m`;
+    case 'danger': return `☢️ ${fmt(prog?.ms || 0)} / ${fmt(X.DANGER_NEED_MS)} im Kreis${S.pos && ch.point && dist(S.pos, ch.point) <= ch.radius ? ' – du bist drin!' : ''}`;
+    case 'meet': {
+      const n = Object.entries(ch.present || {}).filter(([, at]) => now() - at < 15000).length;
+      return `${S.pos && target ? `📏 noch ca. ${fmtDist(Math.round(dist(S.pos, target) / 10) * 10)} · ` : ''}Am Treffpunkt: ${n} von 2`;
+    }
+    case 'checkpoint': case 'rescue':
+      return S.pos && target ? `📏 noch ca. ${fmtDist(Math.round(dist(S.pos, target) / 10) * 10)}` : '';
+    default: return '';
+  }
+}
+
+function runnerJokersHTML() {
+  const m = me();
+  if (m.caught) return '';
+  const anyEnabled = Object.values(extras().rj).some(Boolean);
+  const js = Object.entries(S.game.jokers?.[S.pid] || {}).filter(([, j]) => RUNNER_JOKERS[j.type]);
+  if (!anyEnabled && !js.length) return '';
+  let html = '';
+  if (S.pickFake) {
+    html += `<div class="alert">🎭 <b>Tippe auf die Karte</b>, wo dein falscher Ping erscheinen soll (max. ${X.FAKE_MAX_M} m von dir, in der Zone).</div>
+      <button class="btn small ghost" data-act="cancelFake">Abbrechen</button>`;
+  }
+  html += '<h3>🃏 Deine Joker</h3>';
+  html += js.length
+    ? `<ul class="list">${js.map(([id, j]) => {
+      const c = RUNNER_JOKERS[j.type];
+      return `<li><span class="xicon">${c.icon}</span><div class="grow"><div class="name">${esc(c.name)}</div><div class="small muted">${esc(c.desc)}</div></div>
+        <button class="btn small" data-act="useJoker" data-id="${esc(id)}">Einsetzen</button></li>`;
+    }).join('')}</ul>`
+    : '<p class="muted small" style="margin:0">Noch keine Joker – schaff eine Challenge!</p>';
+  return html;
+}
+
+function hunterJokersHTML(t) {
+  const ex = extras();
+  const types = Object.entries(HUNTER_JOKERS).filter(([k]) => (ex.hj[k] || 0) > 0);
+  if (!types.length) return '';
+  if (S.pickSpeed) {
+    return `<h3>⚡ Speedhunt auf wen?</h3><ul class="list">${runners().filter((p) => !p.caught).map((p) => `
+      <li>${dot(p.id)}<span class="name">${esc(p.name)}</span><button class="btn small primary" data-act="speedTarget" data-id="${esc(p.id)}">⚡ Los</button></li>`).join('')}</ul>
+      <button class="btn small ghost" data-act="speedTarget" data-id="">Abbrechen</button>`;
+  }
+  const btns = types.map(([k, c]) => {
+    const left = hunterJokerLeft(k);
+    const busy = (k === 'speedhunt' && activeSpeed(t)) || (k === 'bearing' && activeBearing(t));
+    return `<button class="btn small jbtn" data-act="useHunterJoker" data-key="${k}" ${left && !busy ? '' : 'disabled'}>${c.icon} ${esc(c.name)} <span class="muted">×${left}</span></button>`;
+  }).join('');
+  return `<h3>🃏 Joker des Jäger-Teams</h3><div class="row">${btns}</div>`;
+}
+
 // Spielleiter ohne Jäger-Rolle bekommt hier die Strafen-Knöpfe (Jäger haben sie in ihrer Liste).
 function hostTools(head, hunter) {
   let html = '';
+  const photos = Object.entries(S.game.photos || {}).filter(([, ph]) => /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(ph.img || ''));
+  if (photos.length) {
+    html += `<h3>📸 Fotos prüfen</h3><p class="muted small" style="margin:0">Aufgabe: ${esc(S.game.ch?.task || '–')}</p>${photos.map(([pid, ph]) => `
+      <div class="card photo"><b>${esc(nameOf(pid))}</b><img src="${ph.img}" alt="Foto von ${esc(nameOf(pid))}">
+      <div class="row"><button class="btn small primary" data-act="photoOk" data-id="${esc(pid)}">✓ Passt</button>
+      <button class="btn small ghost danger" data-act="photoNo" data-id="${esc(pid)}">✗ Ablehnen</button></div></div>`).join('')}`;
+  }
   if (!hunter && !head) {
     const others = runners().filter((p) => !p.caught && p.id !== S.pid);
     if (others.length) {
@@ -390,6 +646,17 @@ function updateMap() {
       keep.add(`h-${p.id}`);
       S.map.setMarker(`h-${p.id}`, live, { color: colorOf(p.id), label: `🎯 ${p.name}`, size: 7, z: 5 });
     }
+    // Challenge-Hinweise & Peilung für die Jäger
+    const ch = activeCh();
+    if (ch?.type === 'checkpoint' && ch.hint) { keep.add('ch-hint'); S.map.setCircle('ch-hint', ch.hint, { color: '#ffd60a', dashed: true, fill: 0.1 }); }
+    if (ch?.type === 'rescue' && g.prison) { keep.add('ch-pt'); S.map.setMarker('ch-pt', g.prison, { color: '#8e8e93', label: '🔒 Gefängnis', size: 10, z: 7 }); }
+    const bi = activeBearing(t) && bearingInfo();
+    if (bi) {
+      const end = { lat: g.bearing.from.lat, lng: g.bearing.from.lng };
+      moveBy(end, 400, bi.dir);
+      keep.add('bearing');
+      S.map.setLine('bearing', [g.bearing.from, end], { color: '#ffd60a' });
+    }
     if (S.focus && g.players?.[S.focus]?.caught) S.focus = null;
     for (const p of runners()) {
       if (p.caught) continue;
@@ -424,10 +691,46 @@ function updateMap() {
       }
     }
   }
+  if (g.status === 'running' && m.role === 'runner' && !m.caught) {
+    // Challenge-Ziele, Radar und Joker-Auswahl für Gejagte
+    const ch = activeCh();
+    if (ch && t >= times().huntAt) {
+      if ((ch.type === 'checkpoint' || ch.type === 'meet') && ch.point) {
+        keep.add('ch-pt');
+        S.map.setMarker('ch-pt', ch.point, { color: '#ffd60a', label: ch.type === 'checkpoint' ? '⭐ Checkpoint' : '🤝 Treffpunkt', size: 10, z: 7 });
+      }
+      if (ch.type === 'rescue' && g.prison) { keep.add('ch-pt'); S.map.setMarker('ch-pt', g.prison, { color: '#8e8e93', label: '🔒 Gefängnis', size: 10, z: 7 }); }
+      if (ch.type === 'danger' && ch.point) { keep.add('ch-circle'); S.map.setCircle('ch-circle', { ...ch.point, radius: ch.radius }, { color: '#ff9f0a' }); }
+    }
+    if (S.radarUntil > Date.now()) {
+      for (const h of hunters()) {
+        const lv = g.live?.[h.id];
+        if (!lv) continue;
+        keep.add(`rad-${h.id}`);
+        S.map.setMarker(`rad-${h.id}`, lv, { color: colorOf(h.id), label: `🎯 ${h.name}`, size: 8, z: 6 });
+      }
+    }
+    if (S.pickFake && S.pos) { keep.add('fake-range'); S.map.setCircle('fake-range', { lat: S.pos.lat, lng: S.pos.lng, radius: X.FAKE_MAX_M }, { color: '#bf5af2', dashed: true, fill: 0.05 }); }
+    const fake = effectsOf(S.pid).fake;
+    if (fake) { keep.add('fake-pt'); S.map.setMarker('fake-pt', fake, { color: '#bf5af2', label: '🎭 falscher Ping', size: 7, z: 4 }); }
+  }
   S.map.prune(keep);
 }
 
 function onMapClick(pt) {
+  // Joker "Falscher Ping": Ort auf der Karte wählen
+  if (S.pickFake && S.screen === 'game') {
+    if (!S.pos) { toast('Kein GPS-Signal.'); return; }
+    const d = dist(pt, S.pos), z = S.game.zone;
+    if (d > X.FAKE_MAX_M) { toast(`Zu weit weg (${fmtDist(d)}) – max. ${X.FAKE_MAX_M} m von dir.`); return; }
+    if (z && dist(pt, z) > z.radius) { toast('Der falsche Ping muss in der Zone liegen.'); return; }
+    const id = S.pickFake;
+    S.pickFake = null;
+    S.fb.update(r(gp()), { [`jokers/${S.pid}/${id}`]: null, [`effects/${S.pid}/fake`]: { lat: pt.lat, lng: pt.lng } }).catch(() => {});
+    toast('🎭 Falscher Ping gesetzt – er wird beim nächsten Ping gesendet.');
+    renderGame();
+    return;
+  }
   if (S.screen !== 'lobby' || !isHost()) return;
   const radius = S.game.zone?.radius || Number($('#l-radius').value) || 500;
   S.fb.set(r(gp('zone')), { lat: pt.lat, lng: pt.lng, radius });
@@ -440,6 +743,8 @@ function startGeo() {
   S.watchId = navigator.geolocation.watchPosition((p) => {
     S.pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: Math.round(p.coords.accuracy || 0) };
     S.geoErr = null;
+    S.posHist.push({ t: now(), lat: S.pos.lat, lng: S.pos.lng });
+    while (S.posHist.length && S.posHist[0].t < now() - 10 * 60000) S.posHist.shift();
     if (S.map && !S.centeredOnMe && !S.game?.zone) { S.centeredOnMe = true; S.map.setView(S.pos, 15); }
     writeHunterLive();
     if (S.isLive) writeRunnerLive();
@@ -465,6 +770,7 @@ function tick() {
   const t = now(), { endAt } = times();
   runnerTick(t);
   botTick(t);
+  extrasHostTick(t);
   if (!g.result && !S.finishing) {
     const rs = runners();
     if (t >= endAt) finish('runners');
@@ -492,9 +798,9 @@ function stopRunnerLive() {
 // sendet er alle paar Sekunden seinen Standort an die Jäger.
 function updateRunnerLive(t) {
   const z = S.game.zone;
-  const outside = !!(z && S.pos && dist(S.pos, z) > z.radius);
+  const outside = !!(z && S.pos && dist(S.pos, z) > z.radius) && graceLeft(t) === 0;
   const pen = activePenalty(S.pid, t);
-  const reason = outside ? 'zone' : (pen ? 'penalty' : null);
+  const reason = outside ? 'zone' : (pen ? (pen.kind === 'meet' ? 'meet' : 'penalty') : null);
   if (!reason) {
     if (S.isLive) { stopRunnerLive(); toast('✅ Live-Ping beendet – du bist wieder unsichtbar.'); }
     return;
@@ -502,7 +808,7 @@ function updateRunnerLive(t) {
   const changed = reason !== S.liveReason;
   if (!S.isLive) {
     vibrate([400, 100, 400, 100, 400]);
-    toast(reason === 'zone' ? '🔴 Zone verlassen – die Jäger sehen dich jetzt LIVE!' : '🔴 Regelverstoß – die Jäger sehen dich jetzt LIVE!');
+    toast({ zone: '🔴 Zone verlassen – die Jäger sehen dich jetzt LIVE!', meet: '🤝 Treffpunkt – die Jäger sehen dich 1 Minute LIVE!' }[reason] || '🔴 Regelverstoß – die Jäger sehen dich jetzt LIVE!');
   }
   S.isLive = true;
   S.liveReason = reason;
@@ -529,13 +835,230 @@ function runnerTick(t) {
   const mine = S.game.pings?.[S.pid] || {};
   if (!mine[key] && !S.sent.has(key)) {
     S.sent.add(key);
-    const due = huntAt + k * iv;
-    S.fb.set(r(gp(`pings/${S.pid}/${key}`)), {
-      lat: S.pos.lat, lng: S.pos.lng, acc: S.pos.acc, t: S.fb.serverTimestamp(), kind: 'regular', k, late: t - due > 60000,
-    }).catch(() => S.sent.delete(key));
+    const due = huntAt + k * iv, eff = effectsOf(S.pid);
+    let data = { lat: S.pos.lat, lng: S.pos.lng, acc: S.pos.acc, t: S.fb.serverTimestamp(), kind: 'regular', k, late: t - due > 60000 };
+    let msg = '📍 Ping! Dein Standort wurde an die Jäger gesendet.', used = null;
+    if (eff.silence) {
+      data = { t: S.fb.serverTimestamp(), kind: 'silent', k };
+      used = 'silence'; msg = '🤫 Funkstille – dieser Ping wurde nicht gesendet.';
+    } else if (eff.fake) {
+      data.lat = eff.fake.lat; data.lng = eff.fake.lng;
+      used = 'fake'; msg = '🎭 Falscher Ping gesendet!';
+    } else if (eff.delay) {
+      const old = posAt(t - X.DELAY_MS);
+      data.lat = old.lat; data.lng = old.lng;
+      used = 'delay'; msg = '⏪ Ping mit deinem Standort von vor 3 Minuten gesendet.';
+    }
+    S.fb.set(r(gp(`pings/${S.pid}/${key}`)), data).catch(() => S.sent.delete(key));
+    if (used) S.fb.remove(r(gp(`effects/${S.pid}/${used}`))).catch(() => {});
     vibrate([200, 100, 200]);
-    toast('📍 Ping! Dein Standort wurde an die Jäger gesendet.');
+    toast(msg);
   }
+
+  runnerExtrasTick(S.pid, S.pos, t);
+
+  // Joker "Frühwarnung"
+  const eff = effectsOf(S.pid);
+  if ((eff.warnUntil || 0) > t) {
+    let near = null;
+    for (const h of hunters()) {
+      const lv = S.game.live?.[h.id];
+      if (!lv || t - lv.t > 30000) continue;
+      const d = dist(S.pos, lv);
+      if (d < X.WARN_RADIUS_M && (near == null || d < near)) near = d;
+    }
+    if (near != null && Date.now() - S.lastWarn > 20000) {
+      S.lastWarn = Date.now();
+      vibrate([500, 100, 500, 100, 500]);
+      toast(`🚨 Jäger in der Nähe! (ca. ${fmtDist(Math.round(near / 10) * 10)})`);
+    }
+  }
+}
+
+// Für einen Gejagten (du selbst oder ein Bot): Speedhunt-/Sofort-Pings, Peilung beantworten, Challenge prüfen
+function runnerExtrasTick(pid, pos, t) {
+  const g = S.game;
+  const sh = activeSpeed(t);
+  if (sh && sh.target === pid && t >= sh.startedAt) {
+    const idx = Math.floor((t - sh.startedAt) / X.SPEED_EVERY_MS);
+    sendExtraPing(pid, `s${sh.id}_${idx}`, pos, 'speed');
+  }
+  if (g.instant && t - g.instant.at < 120000) sendExtraPing(pid, `i${g.instant.id}`, pos, 'instant');
+  const br = activeBearing(t);
+  if (br) {
+    const k = `b${br.id}/${pid}`;
+    if (!S.sent.has(k)) {
+      S.sent.add(k);
+      S.fb.set(r(gp(`bearingResp/${pid}`)), { lat: pos.lat, lng: pos.lng, id: br.id }).catch(() => S.sent.delete(k));
+    }
+  }
+  challengeCheck(pid, pos, t);
+}
+
+function sendExtraPing(pid, key, pos, kind) {
+  const sk = `${pid}/${key}`;
+  if (S.game.pings?.[pid]?.[key] || S.sent.has(sk)) return;
+  S.sent.add(sk);
+  S.fb.set(r(gp(`pings/${pid}/${key}`)), {
+    lat: pos.lat, lng: pos.lng, acc: pos.acc || 10, t: S.fb.serverTimestamp(), kind,
+  }).catch(() => S.sent.delete(sk));
+}
+
+// ---------- Challenges ----------
+function challengeCheck(pid, pos, t) {
+  const g = S.game, ch = activeCh();
+  if (!ch || t < ch.startedAt || t >= ch.endsAt || g.players?.[pid]?.caught) return;
+  const key = `${ch.id}/${pid}`;
+  const prog = S.chProg[key] || (S.chProg[key] = { m: 0, ms: 0, last: null, lastT: Date.now() });
+  const dtMs = Math.min(5000, Date.now() - prog.lastT);
+  prog.lastT = Date.now();
+  const name = nameOf(pid);
+  switch (ch.type) {
+    case 'checkpoint': case 'rescue': {
+      const target = ch.type === 'checkpoint' ? ch.point : g.prison;
+      if (!target || ch.winner || S.chDone.has(key) || dist(pos, target) > X.CHECKPOINT_M) return;
+      S.chDone.add(key);
+      chTx(ch.id, (cur) => (cur.winner ? undefined : { ...cur, winner: pid })).then((res) => {
+        if (!res.committed) return;
+        if (ch.type === 'checkpoint') {
+          awardJokers(pid, 1);
+          announce(`📍 ${name} hat den Checkpoint erreicht und bekommt einen Joker!`);
+        } else {
+          rescueSomeone(pid);
+        }
+      }).catch(() => S.chDone.delete(key));
+      return;
+    }
+    case 'distance': {
+      if (!prog.last) { prog.last = { lat: pos.lat, lng: pos.lng }; return; }
+      const d = dist(prog.last, pos);
+      if (d >= 3) { // kleines GPS-Zittern ignorieren
+        if (d < 100) prog.m += d; // große Sprünge (GPS-Fehler) nicht zählen
+        prog.last = { lat: pos.lat, lng: pos.lng };
+      }
+      if (prog.m >= X.DISTANCE_M) completeFor(pid, key, ch, 1, `👟 ${name} hat ${X.DISTANCE_M} m geschafft und bekommt einen Joker!`);
+      return;
+    }
+    case 'danger': {
+      if (ch.point && dist(pos, ch.point) <= ch.radius) prog.ms += dtMs;
+      if (prog.ms >= X.DANGER_NEED_MS) completeFor(pid, key, ch, 2, `☢️ ${name} hat die Gefahrenzone überstanden und bekommt 2 Joker!`);
+      return;
+    }
+    case 'meet': {
+      const inside = ch.point && dist(pos, ch.point) <= X.MEET_M;
+      const pk = `present-${key}`;
+      if (inside) {
+        throttledBotWrite(pk, 4000, () => chTx(ch.id, (cur) => ({ ...cur, present: { ...(cur.present || {}), [pid]: now() } })));
+      } else if (ch.present?.[pid]) {
+        S.botWrites[pk] = 0;
+        chTx(ch.id, (cur) => {
+          const present = { ...(cur.present || {}) };
+          delete present[pid];
+          return { ...cur, present };
+        }).catch(() => {});
+      }
+      return;
+    }
+    default:
+  }
+}
+
+function completeFor(pid, key, ch, n, msg) {
+  if (ch.done?.[pid] || S.chDone.has(key)) return;
+  S.chDone.add(key);
+  chTx(ch.id, (cur) => (cur.done?.[pid] ? undefined : { ...cur, done: { ...(cur.done || {}), [pid]: now() } })).then((res) => {
+    if (!res.committed) return;
+    awardJokers(pid, n);
+    announce(msg);
+  }).catch(() => S.chDone.delete(key));
+}
+
+function rescueSomeone(byPid) {
+  const caught = runners().filter((p) => p.caught).sort((a, b) => (a.caughtAt || 0) - (b.caughtAt || 0))[0];
+  if (!caught) { announce(`🔓 ${nameOf(byPid)} hat das Gefängnis erreicht – aber niemand war gefangen.`); return; }
+  S.fb.update(r(gp(`players/${caught.id}`)), { caught: false, caughtAt: null, caughtBy: null }).catch(() => {});
+  announce(`🔓 ${nameOf(byPid)} hat ${caught.name} aus dem Gefängnis befreit!`);
+}
+
+// Der Spielleiter steuert die Challenges: neue starten, Treffpunkt auswerten, abgelaufene beenden
+function extrasHostTick(t) {
+  if (!isHost()) return;
+  const g = S.game, { huntAt, endAt } = times();
+  if (t < huntAt) return;
+  const ex = extras();
+  if (g.ch && !CHALLENGES[g.ch.type]) { S.fb.set(r(gp('ch')), null).catch(() => {}); return; } // kaputte Daten aufräumen
+  const ch = activeCh();
+  if (ch) {
+    if (S.chClosing === ch.id) return;
+    let result = null;
+    if ((ch.type === 'checkpoint' || ch.type === 'rescue') && ch.winner) result = `${nameOf(ch.winner)} war erfolgreich`;
+    if (ch.type === 'meet' && !result) {
+      const fresh = Object.entries(ch.present || {})
+        .filter(([id, at]) => t - at < 15000 && g.players?.[id] && !g.players[id].caught).map(([id]) => id);
+      if (fresh.length >= 2) {
+        const upd = {};
+        for (const id of fresh) upd[`penalties/${id}`] = { until: t + X.MEET_LIVE_MS, by: null, reason: 'Treffpunkt', kind: 'meet' };
+        S.fb.update(r(gp()), upd).catch(() => {});
+        fresh.forEach((id) => awardJokers(id, 1));
+        result = `${fresh.map(nameOf).join(' & ')} haben sich getroffen`;
+        announce(`🤝 ${fresh.map(nameOf).join(' & ')} haben sich getroffen – je 1 Joker, aber 1 Minute LIVE sichtbar!`);
+      }
+    }
+    if (!result && t >= ch.endsAt) {
+      const done = Object.keys(ch.done || {});
+      result = done.length ? `geschafft: ${done.map(nameOf).join(', ')}` : 'niemand hat es geschafft';
+      announce(`⌛ Challenge „${CHALLENGES[ch.type].name}“ ist vorbei – ${result}.`, 'runner');
+    }
+    if (result) {
+      S.chClosing = ch.id;
+      const upd = {
+        ch: null,
+        chNextAt: Math.max(ch.startedAt + ex.everyMin * 60000, t + 60000),
+        [`chLog/${ch.id}`]: { type: ch.type, result, at: t },
+      };
+      if (ch.type === 'photo') upd.photos = null;
+      S.fb.update(r(gp()), upd).catch(() => { S.chClosing = null; });
+    }
+    return;
+  }
+  const nextAt = g.chNextAt ?? huntAt + X.FIRST_CHALLENGE_MIN * 60000;
+  if (t >= nextAt && !S.chSpawning) spawnChallenge(t, ex, endAt);
+}
+
+function spawnChallenge(t, ex, endAt) {
+  const g = S.game, free = runners().filter((p) => !p.caught);
+  const options = Object.keys(CHALLENGES)
+    .filter((k) => ex.ch[k] && t + CHALLENGES[k].durMin * 60000 <= endAt)
+    .filter((k) => {
+      if (k === 'rescue') return !!g.prison && free.length > 0 && runners().some((p) => p.caught);
+      if (k === 'meet') return free.length >= 2;
+      if (k === 'danger') return hunterPositions().length > 0;
+      return free.length > 0;
+    });
+  if (!options.length) {
+    if (Object.values(ex.ch).some(Boolean)) S.fb.set(r(gp('chNextAt')), t + 60000).catch(() => {}); // später nochmal versuchen
+    else S.fb.set(r(gp('chNextAt')), endAt).catch(() => {});
+    return;
+  }
+  S.chSpawning = true;
+  const type = options[Math.floor(Math.random() * options.length)], c = CHALLENGES[type];
+  const ch = { id: randomId(6), type, startedAt: t, endsAt: t + c.durMin * 60000 };
+  if (type === 'checkpoint' || type === 'meet') ch.point = randomZonePoint(0.25, 0.8);
+  if (type === 'checkpoint') {
+    const h = { lat: ch.point.lat, lng: ch.point.lng };
+    moveBy(h, Math.random() * (X.CHECKPOINT_HINT_M - 40), Math.random() * 2 * Math.PI);
+    ch.hint = { lat: h.lat, lng: h.lng, radius: X.CHECKPOINT_HINT_M };
+  }
+  if (type === 'danger') {
+    const hs = hunterPositions(), h = hs[Math.floor(Math.random() * hs.length)];
+    ch.point = { lat: h.lat, lng: h.lng };
+    ch.radius = X.DANGER_RADIUS_M;
+  }
+  if (type === 'photo') ch.task = PHOTO_TASKS[Math.floor(Math.random() * PHOTO_TASKS.length)];
+  S.fb.update(r(gp()), { ch, chNextAt: null }).then(() => {
+    announce(`${c.icon} Neue Challenge: ${c.name}!`, 'runner');
+    announce(`🎲 Die Gejagten haben eine neue Challenge: ${c.name}`, 'hunter');
+  }).catch(() => {}).finally(() => { S.chSpawning = false; });
 }
 
 function notifyHunterOfPings() {
@@ -555,7 +1078,7 @@ function notifyHunterOfPings() {
     if (!S.seenLive.has(id)) {
       vibrate([300, 100, 300]);
       const lv = S.game.livepos[id];
-      toast(`🔴 ${nameOf(id)} ist jetzt LIVE sichtbar (${lv.reason === 'zone' ? 'Zone verlassen' : 'Regelverstoß'})`);
+      toast(`🔴 ${nameOf(id)} ist jetzt LIVE sichtbar (${{ zone: 'Zone verlassen', meet: 'Treffpunkt' }[lv.reason] || 'Regelverstoß'})`);
     }
   }
   S.seenLive = liveNow;
@@ -592,7 +1115,7 @@ function actualPos(id) {
 
 // Lädt das Straßennetz der aktuellen Zone (einmal pro Zone)
 function ensureRoads() {
-  const z = S.game?.zone;
+  const z = S.game?.zoneOrig || S.game?.zone;
   if (!z) return S.roads;
   const key = `${z.lat.toFixed(5)},${z.lng.toFixed(5)},${z.radius}`;
   if (S.roads.key === key) return S.roads;
@@ -652,7 +1175,15 @@ function botTick(t) {
         const hp = actualPos(h.id);
         if (hp && dist(hp, st) < BOT_FLEE_M && (!threat || dist(hp, st) < dist(threat, st))) threat = hp;
       }
-      st.move(threat ? { type: 'flee', from: threat } : { type: 'wander' }, BOT_SPEED.runner * (threat ? 1.4 : 1) * dt, z);
+      let intent = { type: 'wander' };
+      const ch = activeCh();
+      const chTarget = ch && t >= huntAt ? (ch.type === 'rescue' ? S.game.prison : ch.point) : null;
+      const wantsCh = chTarget && !ch.done?.[b.id]
+        && (S.botChoice[`${ch.id}/${b.id}`] ??= Math.random() < 0.7); // nicht jeder Bot macht jede Challenge
+      if (threat) intent = { type: 'flee', from: threat };
+      else if (dist(st, z) > z.radius) intent = { type: 'goto', pos: z, key: `zone-${z.radius}` }; // zurück in die (geschrumpfte) Zone
+      else if (wantsCh) intent = { type: 'goto', pos: chTarget, key: `ch-${ch.id}` };
+      st.move(intent, BOT_SPEED.runner * (threat ? 1.4 : 1) * dt, z);
 
       if (t >= huntAt && t < endAt) {
         const k = dueIndex(t), key = `p${k}`, sentKey = `${b.id}/${key}`;
@@ -662,9 +1193,11 @@ function botTick(t) {
             lat: st.lat, lng: st.lng, acc: 10, t: S.fb.serverTimestamp(), kind: 'regular', k, late: false,
           }).catch(() => S.sent.delete(sentKey));
         }
-        // Live-Ping wie bei echten Gejagten: Zone verlassen oder Strafe wegen Regelverstoß
-        const outside = dist(st, z) > z.radius;
-        const reason = outside ? 'zone' : (activePenalty(b.id, t) ? 'penalty' : null);
+        runnerExtrasTick(b.id, st, t);
+        // Live-Ping wie bei echten Gejagten: Zone verlassen, Treffpunkt oder Strafe wegen Regelverstoß
+        const outside = dist(st, z) > z.radius && graceLeft(t) === 0;
+        const pen = activePenalty(b.id, t);
+        const reason = outside ? 'zone' : (pen ? (pen.kind === 'meet' ? 'meet' : 'penalty') : null);
         if (reason) {
           const changed = S.game.livepos?.[b.id]?.reason !== reason;
           throttledBotWrite(`lv-${b.id}`, changed ? 0 : LIVE_WRITE_MS, () => S.fb.set(r(gp(`livepos/${b.id}`)), {
@@ -698,7 +1231,7 @@ function botTick(t) {
 
     for (const p of runners()) {
       const ap = actualPos(p.id);
-      if (!p.caught && ap && dist(ap, st) < BOT_CATCH_M) {
+      if (!p.caught && ap && dist(ap, st) < BOT_CATCH_M && shieldLeft(p.id, t) === 0) {
         S.fb.update(r(gp(`players/${p.id}`)), { caught: true, caughtAt: now(), caughtBy: b.id }).catch(() => {});
         p.caught = true;
         vibrate([300, 100, 300]);
@@ -712,7 +1245,7 @@ function botTick(t) {
   if (m.role === 'hunter' && S.pos && t >= huntAt) {
     for (const b of bots) {
       if (b.role !== 'runner' || b.caught || !S.bots[b.id]) continue;
-      if (dist(S.pos, S.bots[b.id]) < HUMAN_CATCH_M) {
+      if (dist(S.pos, S.bots[b.id]) < HUMAN_CATCH_M && shieldLeft(b.id, t) === 0) {
         S.fb.update(r(gp(`players/${b.id}`)), { caught: true, caughtAt: now(), caughtBy: S.pid }).catch(() => {});
         b.caught = true;
         vibrate([100, 50, 100, 50, 300]);
@@ -740,7 +1273,8 @@ function onGameChange() {
   if (st !== S.lastStatus) {
     if (st === 'lobby') {
       S.sent.clear(); S.warnedFor = null; S.seenPing = {}; S.seenLive = new Set(); S.fittedKey = null;
-      S.bots = {}; S.botWrites = {}; S.focus = null;
+      S.bots = {}; S.botWrites = {}; S.focus = null; S.botChoice = {};
+      S.chProg = {}; S.chDone.clear(); S.chClosing = null; S.pickFake = null; S.pickSpeed = false; S.radarUntil = 0;
       S.isLive = false; S.liveReason = null;
     }
     if (st === 'running' && S.map && S.game.zone) S.map.fitZone(S.game.zone);
@@ -748,6 +1282,8 @@ function onGameChange() {
     S.lastStatus = st;
   }
   notifyHunterOfPings();
+  showEvents();
+  notifyJokers();
   render();
 }
 
@@ -756,6 +1292,8 @@ function subscribe(code) {
   store.set('jz.code', code);
   S.unsub?.();
   S.lastStatus = null;
+  S.seenEvents = null;
+  S.seenJokers = null;
   S.unsub = S.fb.onValue(r(gp()), (snap) => {
     const v = snap.val();
     if (!v) { leaveLocal('Dieses Spiel existiert nicht mehr.'); return; }
@@ -787,6 +1325,19 @@ function readName() {
   if (!name) { toast('Bitte gib zuerst deinen Namen ein.'); $('#h-name').focus(); return null; }
   store.set('jz.name', name);
   return name;
+}
+
+// Alles, was Challenges & Joker während eines Spiels anlegen
+const RESET_EXTRAS = {
+  ch: null, chNextAt: null, chLog: null, jokers: null, effects: null, hUsed: null, speedhunt: null, instant: null,
+  bearing: null, bearingResp: null, zoneGraceUntil: null, zoneOrig: null, photos: null, events: null, prison: null,
+};
+
+async function consumeHunterJoker(key) {
+  const max = extras().hj[key] || 0;
+  const res = await S.fb.runTransaction(r(gp(`hUsed/${key}`)), (cur) => ((cur || 0) >= max ? undefined : (cur || 0) + 1));
+  if (!res.committed) toast('Von diesem Joker ist keiner mehr übrig.');
+  return res.committed;
 }
 
 // ---------- Aktionen ----------
@@ -844,7 +1395,10 @@ const actions = {
 
   kick({ id }) {
     if (!isHost() || !confirm(`${nameOf(id)} aus dem Spiel entfernen?`)) return;
-    S.fb.update(r(gp()), { [`players/${id}`]: null, [`pings/${id}`]: null, [`live/${id}`]: null, [`livepos/${id}`]: null, [`penalties/${id}`]: null });
+    S.fb.update(r(gp()), {
+      [`players/${id}`]: null, [`pings/${id}`]: null, [`live/${id}`]: null, [`livepos/${id}`]: null, [`penalties/${id}`]: null,
+      [`jokers/${id}`]: null, [`effects/${id}`]: null, [`photos/${id}`]: null, [`bearingResp/${id}`]: null,
+    });
   },
 
   async addBot() {
@@ -879,7 +1433,21 @@ const actions = {
 
   async start() {
     if (!isHost() || startProblems().length) return;
-    const upd = { status: 'running', startAt: S.fb.serverTimestamp(), result: null, pings: null, live: null, livepos: null, penalties: null };
+    const g = S.game, ex = extras();
+    // Start-Joker für jeden (echten) Gejagten
+    const jokers = {};
+    for (const p of runners().filter((x) => !x.bot)) {
+      for (let i = 0; i < ex.startJokers; i++) {
+        const type = randomRunnerJoker(ex);
+        if (type) (jokers[p.id] ||= {})[randomId(8)] = { type, at: Date.now() };
+      }
+    }
+    const upd = {
+      status: 'running', startAt: S.fb.serverTimestamp(), result: null, pings: null, live: null, livepos: null, penalties: null,
+      ...RESET_EXTRAS,
+      jokers: Object.keys(jokers).length ? jokers : null,
+      prison: S.pos ? { lat: S.pos.lat, lng: S.pos.lng } : { lat: g.zone.lat, lng: g.zone.lng }, // Gefängnis = Startpunkt
+    };
     for (const p of players()) {
       upd[`players/${p.id}/caught`] = false;
       upd[`players/${p.id}/caughtAt`] = null;
@@ -893,6 +1461,8 @@ const actions = {
     if (!code) return;
     const target = runners().find((p) => !p.caught && String(p.catchCode) === code);
     if (!target) { toast('❌ Falscher Code – oder dieser Spieler ist schon gefangen.'); return; }
+    const sl = shieldLeft(target.id, now());
+    if (sl > 0) { toast(`🛡️ ${target.name} hat ein Schutzschild (noch ${fmt(sl)}) – nicht fangbar!`); return; }
     await S.fb.update(r(gp(`players/${target.id}`)), { caught: true, caughtAt: now(), caughtBy: S.pid });
     vibrate([100, 50, 100, 50, 300]);
     toast(`🎯 ${target.name} gefangen!`);
@@ -907,6 +1477,110 @@ const actions = {
       if (pts.length) S.map.fitPoints(pts);
     }
     if (S.game?.status === 'running') renderGame();
+  },
+
+  toggleExtra({ group, key }) {
+    if (!isHost() || !['ch', 'rj'].includes(group)) return;
+    S.fb.set(r(gp(`settings/extras/${group}/${key}`)), !extras()[group][key]);
+  },
+
+  hjCount({ key, delta }) {
+    if (!isHost() || !HUNTER_JOKERS[key]) return;
+    const n = Math.min(5, Math.max(0, (extras().hj[key] || 0) + Number(delta)));
+    S.fb.set(r(gp(`settings/extras/hj/${key}`)), n);
+  },
+
+  async useJoker({ id }) {
+    const m = me(), j = S.game.jokers?.[S.pid]?.[id];
+    if (!j || m.caught || S.game.status !== 'running') return;
+    const t = now(), c = RUNNER_JOKERS[j.type];
+    if (!c) return;
+    if (t < times().huntAt) { toast('Joker kannst du erst ab Jagdstart einsetzen.'); return; }
+    if (j.type === 'fake') {
+      if (!S.pos) { toast('Kein GPS-Signal.'); return; }
+      S.pickFake = id;
+      S.map?.fitPoints([S.pos, { lat: S.pos.lat + 0.0045, lng: S.pos.lng }, { lat: S.pos.lat - 0.0045, lng: S.pos.lng }]);
+      renderGame();
+      return;
+    }
+    if (!confirm(`${c.icon} ${c.name} einsetzen?\n\n${c.desc}`)) return;
+    const upd = { [`jokers/${S.pid}/${id}`]: null };
+    if (j.type === 'silence') upd[`effects/${S.pid}/silence`] = true;
+    if (j.type === 'delay') upd[`effects/${S.pid}/delay`] = true;
+    if (j.type === 'warn') upd[`effects/${S.pid}/warnUntil`] = t + X.WARN_MS;
+    if (j.type === 'shield') upd[`effects/${S.pid}/shieldUntil`] = t + X.SHIELD_MS;
+    await S.fb.update(r(gp()), upd);
+    if (j.type === 'radar') { S.radarUntil = Date.now() + X.RADAR_MS; if (S.game.zone) S.map?.fitZone(S.game.zone); }
+    if (j.type === 'shield') announce(`🛡️ ${nameOf(S.pid)} hat ein Schutzschild – 2 Minuten nicht fangbar!`, 'hunter');
+    toast(`${c.icon} ${c.name} eingesetzt!`);
+    renderGame();
+  },
+
+  cancelFake() {
+    S.pickFake = null;
+    renderGame();
+  },
+
+  async useHunterJoker({ key }) {
+    const m = me(), t = now(), c = HUNTER_JOKERS[key];
+    if (!c || m?.role !== 'hunter' || S.game.status !== 'running' || t < times().huntAt) return;
+    if (hunterJokerLeft(key) <= 0) { toast('Von diesem Joker ist keiner mehr übrig.'); return; }
+    if (key === 'speedhunt') {
+      if (activeSpeed(t)) { toast('Es läuft schon ein Speedhunt.'); return; }
+      S.pickSpeed = true;
+      renderGame();
+      return;
+    }
+    if (key === 'bearing' && !S.pos) { toast('Kein GPS-Signal – Peilung braucht deinen Standort.'); return; }
+    if (!confirm(`${c.icon} ${c.name} einsetzen?\n\n${c.desc}`)) return;
+    if (!(await consumeHunterJoker(key))) return;
+    if (key === 'instant') {
+      await S.fb.set(r(gp('instant')), { id: randomId(6), at: t, by: S.pid });
+      announce('📍 Sofort-Ping! Die Jäger sehen gleich eure Position.', 'runner');
+      announce(`📍 ${nameOf(S.pid)} hat einen Sofort-Ping ausgelöst`, 'hunter');
+    }
+    if (key === 'bearing') {
+      await S.fb.update(r(gp()), { bearing: { id: randomId(6), by: S.pid, from: { lat: S.pos.lat, lng: S.pos.lng }, until: t + X.BEARING_MS }, bearingResp: null });
+      announce(`🧭 ${nameOf(S.pid)} hat eine Peilung gestartet`, 'hunter');
+    }
+    if (key === 'shrink') {
+      const z = S.game.zone, nr = Math.max(50, Math.round(z.radius * X.SHRINK_FACTOR));
+      await S.fb.update(r(gp()), { 'zone/radius': nr, zoneOrig: S.game.zoneOrig || z, zoneGraceUntil: t + X.SHRINK_GRACE_MS });
+      announce(`🔻 Die Zone schrumpft auf ${fmtDist(nr)} Radius! Gejagte haben 3 Minuten, um hineinzukommen.`);
+    }
+  },
+
+  async speedTarget({ id }) {
+    S.pickSpeed = false;
+    if (!id) { renderGame(); return; }
+    const t = now();
+    if (activeSpeed(t)) { toast('Es läuft schon ein Speedhunt.'); return; }
+    if (!(await consumeHunterJoker('speedhunt'))) return;
+    await S.fb.set(r(gp('speedhunt')), { id: randomId(6), target: id, by: S.pid, startedAt: t, until: t + X.SPEED_MS });
+    announce('⚡ Speedhunt! Einer von euch wird jetzt 3 Minuten lang alle 30 Sekunden geortet.', 'runner');
+    announce(`⚡ Speedhunt auf ${nameOf(id)} gestartet`, 'hunter');
+  },
+
+  photo() {
+    $('#photo-input').click();
+  },
+
+  async photoOk({ id }) {
+    if (!isHost()) return;
+    const ch = activeCh();
+    await S.fb.set(r(gp(`photos/${id}`)), null);
+    if (ch?.type === 'photo') {
+      const res = await chTx(ch.id, (cur) => (cur.done?.[id] ? undefined : { ...cur, done: { ...(cur.done || {}), [id]: now() } }));
+      if (!res.committed) return;
+    }
+    awardJokers(id, 1);
+    announce(`📸 Foto von ${nameOf(id)} akzeptiert – 1 Joker!`);
+  },
+
+  async photoNo({ id }) {
+    if (!isHost()) return;
+    await S.fb.set(r(gp(`photos/${id}`)), null);
+    announce(`📸 Foto von ${nameOf(id)} wurde abgelehnt – versuch's nochmal!`, 'runner');
   },
 
   async penalty({ id }) {
@@ -933,7 +1607,8 @@ const actions = {
 
   async again() {
     if (!isHost()) return;
-    const upd = { status: 'lobby', startAt: null, result: null, pings: null, live: null, livepos: null, penalties: null };
+    const upd = { status: 'lobby', startAt: null, result: null, pings: null, live: null, livepos: null, penalties: null, ...RESET_EXTRAS };
+    if (S.game.zoneOrig) upd.zone = S.game.zoneOrig; // geschrumpfte Zone zurücksetzen
     for (const p of players()) {
       upd[`players/${p.id}/caught`] = false;
       upd[`players/${p.id}/caughtAt`] = null;
@@ -955,7 +1630,10 @@ const actions = {
     const others = Object.entries(g.players || {}).filter(([id, p]) => id !== pid && !p.bot)
       .sort((a, b) => (a[1].joinedAt || 0) - (b[1].joinedAt || 0));
     if (!others.length) { await S.fb.remove(S.fb.ref(S.db, base)); return; }
-    const upd = { [`players/${pid}`]: null, [`pings/${pid}`]: null, [`live/${pid}`]: null, [`livepos/${pid}`]: null, [`penalties/${pid}`]: null };
+    const upd = {
+      [`players/${pid}`]: null, [`pings/${pid}`]: null, [`live/${pid}`]: null, [`livepos/${pid}`]: null, [`penalties/${pid}`]: null,
+      [`jokers/${pid}`]: null, [`effects/${pid}`]: null, [`photos/${pid}`]: null, [`bearingResp/${pid}`]: null,
+    };
     if (g.hostId === pid) upd.hostId = others[0][0];
     await S.fb.update(S.fb.ref(S.db, base), upd);
   },
@@ -1021,6 +1699,32 @@ function bindEvents() {
       S.fb.set(r(gp(`settings/${k}`)), v);
     });
   }
+
+  for (const [k, lo, hi] of [['everyMin', 3, 60], ['startJokers', 0, 5]]) {
+    const el = $(`#x-${k}`);
+    el.addEventListener('change', () => {
+      if (!isHost()) return;
+      const v = Math.min(hi, Math.max(lo, Math.round(Number(el.value) || 0)));
+      el.value = String(v);
+      S.fb.set(r(gp(`settings/extras/${k}`)), v);
+    });
+  }
+
+  $('#photo-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const img = await compressImage(file);
+      const ch = activeCh();
+      if (!ch || ch.type !== 'photo') { toast('Die Foto-Challenge ist schon vorbei.'); return; }
+      await S.fb.set(r(gp(`photos/${S.pid}`)), { img, chId: ch.id, at: now() });
+      toast('📤 Foto gesendet – der Spielleiter prüft es.');
+      renderGame();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
 
   $('#h-code').addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); });
 

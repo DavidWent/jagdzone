@@ -97,6 +97,15 @@ class LeafletView {
     if (!l) { l = L.polyline(ll, style).addTo(this.map); this.lines.set(id, l); l.bringToBack(); }
     else { l.setLatLngs(ll); l.setStyle(style); }
   }
+  setCircle(id, c, o = {}) {
+    const style = {
+      radius: c.radius, color: o.color || '#ff9f0a', weight: 2, dashArray: o.dashed ? '6 6' : null,
+      fillColor: o.color || '#ff9f0a', fillOpacity: o.fill ?? 0.12, interactive: false,
+    };
+    let l = this.lines.get(id);
+    if (!l) { l = L.circle([c.lat, c.lng], style).addTo(this.map); this.lines.set(id, l); }
+    else { l.setLatLng([c.lat, c.lng]); l.setRadius(c.radius); l.setStyle(style); }
+  }
   fitPoints(pts) {
     if (pts.length === 1) { this.map.setView([pts[0].lat, pts[0].lng], 17); return; }
     this.map.fitBounds(L.latLngBounds(pts.map((p) => [p.lat, p.lng])).pad(0.25));
@@ -176,6 +185,15 @@ class GoogleView {
     const opts = { path, strokeColor: o.color || '#fff', strokeOpacity: 0, icons: [{ icon: dash, offset: '0', repeat: '14px' }], clickable: false, zIndex: 0 };
     let l = this.lines.get(id);
     if (!l) { l = new google.maps.Polyline({ ...opts, map: this.map }); this.lines.set(id, l); }
+    else l.setOptions(opts);
+  }
+  setCircle(id, c, o = {}) {
+    const opts = {
+      center: ll(c), radius: c.radius, strokeColor: o.color || '#ff9f0a', strokeWeight: 2, strokeOpacity: 0.9,
+      fillColor: o.color || '#ff9f0a', fillOpacity: o.fill ?? 0.12, clickable: false, zIndex: 0,
+    };
+    let l = this.lines.get(id);
+    if (!l) { l = new google.maps.Circle({ ...opts, map: this.map }); this.lines.set(id, l); }
     else l.setOptions(opts);
   }
   fitPoints(pts) {

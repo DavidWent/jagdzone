@@ -31,6 +31,41 @@
    - Sind alle Gejagten gefangen, **gewinnen die Jäger**.
    - Läuft die Jagdzeit ab und ist noch mindestens ein Gejagter frei, **gewinnen die Gejagten**.
 
+## Challenges & Joker
+Der Spielleiter wählt in der Lobby aus, welche Challenges und Joker vorkommen. Er legt auch fest, wie oft eine neue Challenge kommt und wie viele Start-Joker jeder Gejagte bekommt.
+
+### Challenges (nur für Gejagte)
+Die erste Challenge kommt 3 Minuten nach Jagdstart, danach regelmäßig. Es läuft immer nur eine gleichzeitig. Wer eine Challenge schafft, bekommt einen **zufälligen** Joker aus den erlaubten Gejagten-Jokern.
+
+| Challenge | Aufgabe | Belohnung |
+|---|---|---|
+| 📍 Checkpoint | Als Erster einen Punkt auf der Karte erreichen (10 min). Die Jäger sehen einen ungefähren Kreis. | 1 Joker |
+| 👟 Strecke machen | 500 m in 8 Minuten laufen | 1 Joker (jeder, der es schafft) |
+| 🔓 Gefangenen befreien | Das Gefängnis (Startpunkt) erreichen. Die Jäger sehen es. | Der zuerst Gefangene ist wieder frei |
+| ☢️ Gefahrenzone | Insgesamt 2 Minuten im Kreis um den Standort eines Jägers verbringen | 2 Joker |
+| 📸 Foto-Challenge | Etwas Bestimmtes fotografieren; der Spielleiter bestätigt | 1 Joker |
+| 🤝 Treffpunkt | Zwei Gejagte gleichzeitig am Treffpunkt | je 1 Joker, aber beide 1 Minute LIVE |
+
+### Joker für Gejagte
+| Joker | Wirkung |
+|---|---|
+| 🤫 Funkstille | Der nächste Ping wird nicht gesendet. Die Jäger sehen „Funkstille“. |
+| 🎭 Falscher Ping | Der nächste Ping zeigt einen selbst gewählten Ort (max. 500 m entfernt, in der Zone) |
+| ⏪ Verzögerung | Der nächste Ping zeigt den Standort von vor 3 Minuten |
+| 📡 Radar | 20 Sekunden lang sieht man alle Jäger |
+| 🚨 Frühwarnung | 10 Minuten lang Alarm, wenn ein Jäger näher als 150 m ist |
+| 🛡️ Schutzschild | 2 Minuten nicht fangbar. Die Jäger werden informiert. |
+
+### Joker für Jäger
+Die Jäger haben eine feste Anzahl für das ganze Team. Sie können damit keine Challenges machen.
+
+| Joker | Wirkung |
+|---|---|
+| ⚡ Speedhunt | 3 Minuten lang alle 30 Sekunden der Standort eines gewählten Gejagten. Alle Gejagten werden gewarnt, wissen aber nicht, wen es trifft. |
+| 📍 Sofort-Ping | Sofort ein Ping von allen Gejagten |
+| 🧭 Peilung | 30 Sekunden lang eine Linie in Richtung des nächsten Gejagten, ohne Entfernung |
+| 🔻 Zone schrumpfen | Die Zone wird 25 % kleiner. Gejagte haben 3 Minuten, um hineinzukommen, sonst sind sie LIVE sichtbar. |
+
 ## Fair-Play
 - Die App muss bei Gejagten **geöffnet** bleiben, sonst kann kein Ping gesendet werden. Verpasst jemand einen Ping, sehen die Jäger die Warnung „Ping überfällig“.
 - Keine Verstecke in Privatwohnungen oder auf gesperrten Grundstücken.
@@ -38,5 +73,4 @@
 - Im Straßenverkehr hat Sicherheit immer Vorrang vor dem Spiel.
 
 ## Geplant für später
-- Missionen für die Gejagten
 - Sonderregeln (z. B. Speedhunts, Joker, Anti-Team-Radius, Max-Zeit an einem Ort)
